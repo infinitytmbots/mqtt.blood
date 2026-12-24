@@ -1,0 +1,152 @@
+/// Every example in README.md and docs/, on a fake broker.
+namespace mqtt.readme
+
+fn hello(client: mqtt.Client) needs { mqtt.Io, std.sys.Stdio } fails { std.sys.IoError, mqtt.Error, std.Malformed } {
+    let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
+    client.publish("home/kitchen/temperature", "21.5", mqtt.PublishOptions { qos: .AtLeastOnce })?
+    let message = client.recv()?
+    std.sys.Stdio.write_out("${message.topic}: ${message.text()?}\n")?
+}
+
+fn watch(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
+    let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
+    let _ = client.subscribe("home/door", .ExactlyOnce)?
+    while true {
+        let message = client.recv()?
+        if mqtt.matches("home/+/temperature", message.topic) { client.publish("log/temperature", message.payload)? }
+        if message.topic == "home/door" { client.publish("log/door", message.payload)? }
+    }
+}
+
+fn switch_lamp(client: mqtt.Client, on: bool) needs { mqtt.Io } fails { mqtt.Error } {
+    client.publish("home/lamp", if on { "on" } else { "off" }, mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+}
+
+fn send_readings(client: mqtt.Client, readings: Vec<str>) needs { mqtt.Io } fails { mqtt.Error } {
+    for reading in readings { client.publish_via_queue("readings", reading, mqtt.PublishOptions { qos: .AtLeastOnce })? }
+    client.flush()?
+}
+
+fn relay(client: mqtt.Client, readings: Vec<str>) needs { mqtt.Io, std.tasks.Tasks } fails { mqtt.Error } {
+    let _ = client.subscribe("commands", .AtLeastOnce)?
+    let _ = all {
+        send_readings(client, readings)?,
+        obey(client)?,
+    }
+}
+
+fn obey(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
+    loop {
+        let command = client.recv()?
+        if command.payload == std.bytes.of_str("stop") { break }
+    }
+}
+
+fn connect_device(url: str, id: str) -> mqtt.Client needs { mqtt.Io } fails { mqtt.Error } {
+    let config = mqtt.Config.from_url(url)?
+    config.client_id = id.clone()
+    config.clean_start = false
+    config.session_expiry_interval = 3_600
+    config.will = .Some(mqtt.Will { topic: "status/$id", payload: std.bytes.of_str("offline"), qos: .AtLeastOnce, retain: true })
+    let client = mqtt.Client.connect_with(config)?
+    errdefer client.close()
+    client.publish("status/$id", "online", mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+    client
+}
+
+fn answer(client: mqtt.Client, request: mqtt.Message) needs { mqtt.Io } fails { mqtt.Error } {
+    let .Some(topic) = request.properties.response_topic else { return }
+    let properties = mqtt.Properties { correlation_data: request.properties.correlation_data.clone(), content_type: .Some("text/plain") }
+    client.publish(topic, "done", mqtt.PublishOptions { qos: .AtLeastOnce, properties })?
+}
+
+fn store_all(client: mqtt.Client, store: (str) -> bool) needs { mqtt.Io } fails { mqtt.Error } {
+    // The client was made with `manual_acks: true`.
+    while client.recv_timeout(1_000)? is .Some(message) {
+        if store(message.text() ?? "") { client.ack(message)? }
+    }
+}
+
+fn pay(client: mqtt.Client, order: str) -> str needs { mqtt.Io } {
+    match (try client.publish("orders/paid", order, mqtt.PublishOptions { qos: .ExactlyOnce })) {
+        .Ok(_) => "sent",
+        .Err(e) if e.is_outcome_unknown() => "unclear, check before you send it again",
+        .Err(.Refused { reason: .NotAuthorized, .. }) => "this client may not publish orders",
+        .Err(e) => "publish failed: $e",
+    }
+}
+
+fn alarm(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
+    let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
+    let message = client.recv()?
+    if (std.num.parse_f64(message.text() ?? "") ?? 0.0) > 30.0 { client.publish("home/alarm", message.topic, mqtt.PublishOptions { qos: .AtLeastOnce })? }
+}
+
+test "a hot room raises the alarm" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.new()?
+        defer fake.close()
+        fake.publish("home/kitchen/temperature", "31")
+        alarm(fake.client())?
+        assert fake.published()[0].topic == "home/alarm"
+    }
+}
+
+test "a lost connection goes unnoticed" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.new()?
+        defer fake.close()
+        let _ = fake.client().subscribe("home/#", .AtLeastOnce)?
+        fake.disconnect()
+        switch_lamp(fake.client(), true)?
+        assert fake.subscriptions()[0].filter == "home/#" && fake.client().status().reconnects == 1
+    }
+}
+
+test "the other examples" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = mqtt.Fake.with_config(mqtt.Config { host: "fake", send_queue: 3 })?
+        defer fake.close()
+        hello(fake.client())?
+        fake.client().unsubscribe("home/+/temperature")?
+        fake.publish("home/attic/temperature", "20")
+        fake.publish("home/door", "open", mqtt.PublishOptions { qos: .ExactlyOnce })
+        fake.publish("commands", "stop")
+        let stopped = try {
+            with_timeout(std.time.millis(300)) { watch(fake.client())? }
+            false
+        } catch { std.tasks.Timeout { .. } | mqtt.Error.Cancelled => true, _ => ? }
+        assert stopped
+        let topics = [m.topic.clone() for m in fake.published()]
+        assert topics.contains("log/temperature") && topics.contains("log/door")
+        relay(fake.client(), ["1", "2", "3", "4", "5", "6"])?
+        assert [m.text()? for m in fake.published() if m.topic == "readings"] == ["1", "2", "3", "4", "5", "6"]
+        let request = mqtt.Message { topic: "q", payload: [], properties: mqtt.Properties { response_topic: .Some("answers"), correlation_data: .Some([7]) } }
+        answer(fake.client(), request)?
+        let sent = fake.published()
+        let last = sent.pop()?
+        assert last.topic == "answers" && last.properties.correlation_data == .Some([7])
+        assert pay(fake.client(), "17") == "sent"
+        fake.refuse("orders/#", .NotAuthorized)
+        assert pay(fake.client(), "18") == "this client may not publish orders"
+        let refused = match (try connect_device("mqtt://127.0.0.1:1", "lamp-1")) {
+            .Ok(client) => {
+                client.close()
+                false
+            },
+            .Err(e) => e is .Network { .. },
+        }
+        assert refused
+    }
+}
+
+test "messages that weren't stored aren't acknowledged" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(mqtt.Config { host: "fake", manual_acks: true })?
+        defer fake.close()
+        let _ = fake.client().subscribe("a", .AtLeastOnce)?
+        for i in 0..3 { fake.publish("a", "$i", mqtt.PublishOptions { qos: .AtLeastOnce }) }
+        store_all(fake.client()) { text => text != "1" }?
+        assert fake.client().status().connected
+    }
+}

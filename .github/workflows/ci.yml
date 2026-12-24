@@ -1,0 +1,55 @@
+name: ci
+on:
+  pull_request:
+  workflow_dispatch: # Adds a "Run workflow" button under Actions.
+# A new push to a pull request stops the run of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The property tests only run on Blood's virtual machine, so not with `--release` or `--guard`.
+          - name: Linux
+            run: |
+              python3 .github/scripts/api_docs.py --check
+              blood check
+              blood lint *.blood internal/*.blood
+              blood test
+              blood test --release $(ls *_tests.blood | grep -v property)
+              blood test --guard $(ls *_tests.blood | grep -v property)
+          - name: Data races and memory errors
+            run: |
+              blood test --tsan $(ls *_tests.blood | grep -v property)
+              blood test --asan $(ls *_tests.blood | grep -v property)
+          - name: Mosquitto
+            run: |
+              bash .github/scripts/integration.sh mosquitto
+          - name: EMQX
+            run: |
+              bash .github/scripts/integration.sh emqx
+          - name: Install as in the README
+            run: |
+              bash .github/scripts/install.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_VERSION: 0.0.21 # Keep in step with `toolchain` in package.blood.
+      BLOOD_NO_VERDICT_CACHE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg lock
+      - run: ${{ matrix.run }}

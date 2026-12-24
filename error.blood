@@ -1,0 +1,74 @@
+/// What can go wrong when talking to a broker.
+namespace mqtt
+
+/// Every failure in this package.
+@derive(Eq)
+pub enum Error {
+    /// The URL or a setting is wrong. The text never quotes the URL.
+    Config(str),
+    /// An argument that MQTT doesn't allow, such as a topic with a wildcard in it.
+    Argument(str),
+    /// The connection couldn't be opened, or broke. `sent` is true if the packet may have reached
+    /// the broker.
+    Network { address: str, reason: str, sent: bool },
+    /// TLS refused the broker, or the broker refused TLS.
+    Tls { address: str, reason: str },
+    /// Time ran out. `sent` is true if the packet may have reached the broker.
+    Timeout { doing: str, sent: bool },
+    /// The broker refused the connection.
+    ConnectionRefused { reason: ReasonCode, message: str },
+    /// The broker refused a publish, subscribe or unsubscribe.
+    Refused { reason: ReasonCode, message: str },
+    /// The broker ended the connection and said why.
+    Disconnected { reason: ReasonCode, message: str },
+    /// The broker sent something that isn't valid MQTT.
+    Protocol(str),
+    /// The packet is larger than the broker accepts.
+    PacketTooLarge { size: u64, max: u64 },
+    /// The publish queue or the subscription request queue is full.
+    QueueFull,
+    /// The task was cancelled while it waited.
+    Cancelled,
+}
+
+/// True if a message may have arrived although publishing it failed. Check before you repeat one
+/// that must not arrive twice.
+pub fn Error.is_outcome_unknown(e: Error) -> bool {
+    match e {
+        .Network { sent, .. } | .Timeout { sent, .. } => sent,
+        _ => false,
+    }
+}
+
+/// The broker's reason code, if it gave one.
+pub fn Error.reason(e: Error) -> Option<ReasonCode> {
+    match e {
+        .ConnectionRefused { reason, .. } | .Refused { reason, .. } | .Disconnected { reason, .. } => .Some(reason),
+        _ => .None,
+    }
+}
+
+priv fn push_reason(mut out: str, what: str, reason: ReasonCode, message: str) {
+    out.push("$what: $reason")
+    if !message.is_empty() { out.push(" ($message)") }
+}
+
+/// A sentence for people.
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Config(why) => out.push("invalid MQTT configuration: $why"),
+            .Argument(why) => out.push(why),
+            .Network { address, reason, .. } => out.push("$address: $reason"),
+            .Tls { address, reason } => out.push("$address: TLS failed: $reason"),
+            .Timeout { doing, .. } => out.push("timed out $doing"),
+            .ConnectionRefused { reason, message } => push_reason(mut out, "the broker refused the connection", reason, message),
+            .Refused { reason, message } => push_reason(mut out, "the broker refused", reason, message),
+            .Disconnected { reason, message } => push_reason(mut out, "the broker ended the connection", reason, message),
+            .Protocol(why) => out.push("unexpected data from the broker: $why"),
+            .PacketTooLarge { size, max } => out.push("the packet has $size bytes, and the broker accepts $max"),
+            .QueueFull => out.push("the outgoing request queue is full"),
+            .Cancelled => out.push("the task was cancelled"),
+        }
+    }
+}

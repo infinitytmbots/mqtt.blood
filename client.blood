@@ -1,0 +1,728 @@
+/// The client: one connection that any number of tasks can share.
+namespace mqtt
+
+/// A connection to a broker, which comes back by itself when it breaks.
+///
+/// Make one and share it: tasks can use the same client at the same time. Close it when done.
+///
+/// ```blood
+/// let client = mqtt.Client.connect("mqtt://localhost")?
+/// defer client.close()
+/// client.subscribe("home/+/temperature", .AtLeastOnce)?
+/// while true {
+///     let message = client.recv()?
+///     handle(message.topic, message.text()?)
+/// }
+/// ```
+///
+/// There is no hidden thread. The network is served while a call waits, for all tasks at once, so
+/// some task should be in [[Client.recv]] most of the time. A client that nobody calls for longer
+/// than `keep_alive` loses its connection, and opens a new one at the next call.
+pub struct Client {
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    /// Interrupts the task that waits for the network.
+    priv waker: std.sys.Waker,
+    priv timeout_ms: u64,
+}
+
+/// What tasks share. The lock is only held to look at it, never while waiting for the network.
+priv struct State {
+    priv session: internal.Session,
+    /// `.None` while a task serves the network with it.
+    priv link: Option<internal.Link>,
+    /// What the task that has the link is doing.
+    priv duty: Duty,
+    /// Tasks that wait until another one has served them, or stops serving.
+    priv waiters: Vec<Waiter>,
+    priv last_waiter: u64,
+    /// Set when the client can't go on.
+    priv ended: Option<Error>,
+    priv last_error: Option<Error>,
+    priv connections: u64,
+    /// Failed attempts in a row, and when to try again.
+    priv attempts: u64,
+    priv retry_ns: u64,
+    priv online_ns: u64,
+    /// When the network was last looked after.
+    priv served_ns: u64,
+}
+
+/// Tells other tasks if the one that serves the network will see what they leave for it.
+@derive(Copy)
+priv enum Duty {
+    /// It will look at the state again.
+    Awake,
+    /// It waits for the network, and looks once it is woken.
+    Asleep,
+    /// It has looked for the last time.
+    Leaving,
+}
+
+priv struct Waiter {
+    priv id: u64,
+    priv want: Want,
+    priv flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+/// What a call waits for.
+@derive(Copy)
+priv enum Want {
+    Connected,
+    Result(u64),
+    Message,
+    /// Space in the queue.
+    Room,
+    Flushed(u64),
+    /// The link, or a task that will look at the state.
+    Service,
+    /// Serve until the deadline, cancellation or a terminal error.
+    Nothing,
+}
+
+/// How the client is doing.
+@derive(Eq, Show)
+pub struct Status {
+    pub connected: bool,
+    /// How often a connection was lost and replaced.
+    pub reconnects: u64,
+    /// Messages that wait to be sent or acknowledged.
+    pub unacknowledged: u64,
+    /// QoS 0 messages dropped because nobody received them in time.
+    pub dropped: u64,
+    /// Why the last connection, or attempt at one, ended.
+    pub last_error: Option<Error>,
+}
+
+priv const MS: u64 = 1_000_000
+/// How often a call looks after the network even if it already has what it wants.
+priv const SERVE_EVERY_NS: u64 = 10 * MS
+/// A connection that held this long starts the waits between attempts over.
+priv const STABLE_NS: u64 = 10_000 * MS
+/// How long closing may take.
+priv const CLOSE_LIMIT_NS: u64 = 1_000 * MS
+
+/// Connects with a URL such as `mqtt://localhost:1883`. See [[Client.connect_with]].
+pub fn Client.connect(url: str) -> Client needs { Io } fails { Error } { Client.connect_with(Config.from_url(url)?)? }
+
+/// Connects, and checks that the broker accepts the client. Fails if the first attempt does.
+/// Later on, lost connections are replaced unless `reconnect` is off.
+pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error } { connect_to(config, .None)? }
+
+priv fn connect_to(config: Config, move fake: Option<internal.FakeScript>) -> Client needs { Io } fails { Error } {
+    let settings = config.clone()
+    let random: [u8; 10] = [0u8; 10]
+    let ready = try {
+        settings.validate()?
+        internal.fill_random(mut random)?
+    }
+    if ready is .Err(e) {
+        if move fake is .Some(script) { internal.release_script(move script) }
+        fail e.clone()
+    }
+    // MQTT 3.1.1 has no way to learn a name the broker made up.
+    if settings.client_id.is_empty() { settings.client_id = "blood_".concat(std.enc.hex_str(random[0..8])) }
+    let (link, waker) = internal.new_link(settings, move fake)?
+    let state = State {
+        session: internal.Session.new(settings, std.bytes.load_u16_le(random, 8)),
+        link: .Some(link),
+        duty: .Awake,
+        waiters: [],
+        last_waiter: 0,
+        ended: .None,
+        last_error: .None,
+        connections: 0,
+        attempts: 0,
+        retry_ns: 0,
+        online_ns: 0,
+        served_ns: 0,
+    }
+    let client = Client { state: std.sync.Shared.new_mutex(state), waker, timeout_ms: settings.timeout_ms }
+    errdefer client.close()
+    let _ = client.wait_for(.Connected, .None)?
+    client
+}
+
+/// Keeps the connection alive and handles reconnects without taking messages. Useful in a
+/// separate task for a publisher that can sit idle. Cancel that task before closing the client.
+/// For a subscriber, keep calling [[Client.recv]] to drain the bounded inbox.
+pub fn Client.run(c: Client) needs { Io } fails { Error } {
+    let ended = try c.wait_for(.Nothing, .None)
+    if ended is .Err(.Cancelled) { return }
+    if ended is .Err(e) { fail e.clone() }
+}
+
+/// Waits for a local write for QoS 0, PUBACK for QoS 1 or PUBCOMP for QoS 2.
+/// `payload` can be text or bytes.
+///
+/// A lost session before PUBCOMP leaves a QoS 2 publish with an unknown outcome, even after
+/// PUBREC. Check [[Error.is_outcome_unknown]] before retrying.
+///
+/// ```blood
+/// client.publish("home/lamp", "on")?
+/// client.publish("home/lamp", "on", mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+/// ```
+pub fn Client.publish(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error } {
+    let until = c.deadline()
+    loop {
+        let now = std.sys.Clock.now()
+        let taken = std.sync.Shared.with_mutex(c.state) { mut s => try s.session.publish(topic, payload, options, true, now) }
+        match move taken {
+            .Ok(ticket) => {
+                let _ = c.finish(ticket, until, "publishing a message")?
+                break
+            },
+            .Err(.QueueFull) => if !c.wait_for(.Room, until)? { fail .Timeout { doing: "waiting for space in the queue", sent: false } },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Queues a message, and waits only if `send_queue` messages are waiting already.
+///
+/// Call [[Client.flush]] to wait for completion and check for failures.
+///
+/// ```blood
+/// for reading in readings { client.publish_via_queue("readings", reading, options)? }
+/// client.flush()?
+/// ```
+pub fn Client.publish_via_queue(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error } {
+    let until: Option<u64> = .None
+    loop {
+        match (try c.try_publish(topic, payload, options)) {
+            .Ok(_) => break,
+            .Err(.QueueFull) => {
+                if until is .None { until = c.deadline() }
+                if !c.wait_for(.Room, until)? { fail .Timeout { doing: "waiting for space in the queue", sent: false } }
+            },
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Like [[Client.publish_via_queue]], but fails with [[Error.QueueFull]] instead of waiting.
+pub fn Client.try_publish(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error } {
+    let now = std.sys.Clock.now()
+    let first = std.sync.Shared.with_mutex(c.state) { mut s => s.queue(topic, payload, options, now) }
+    if first is .Err(.QueueFull) {
+        // Answers may have arrived that nobody has read.
+        c.serve_once()?
+        let second = std.sync.Shared.with_mutex(c.state) { mut s => s.queue(topic, payload, options, now) }
+        if second is .Err(e) { fail e.clone() }
+    } else if first is .Err(e) {
+        fail e.clone()
+    }
+    if first is .Ok(served) && served { return }
+    if !c.write_now(now) { c.serve_once()? }
+}
+
+/// Takes a message that nobody waits for. Returns whether another task is certain to send it.
+priv fn State.queue(mut s: State, topic: str, payload: [u8], options: PublishOptions, now: u64) -> Result<bool, Error> {
+    if s.ended is .Some(e) { return .Err(e.clone()) }
+    match (try s.session.publish(topic, payload, options, false, now)) {
+        .Ok(_) => .Ok(s.link is .None && s.duty is .Awake),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// Waits for earlier messages to finish with the same guarantees as [[Client.publish]].
+/// Reports the first pending queue failure once, including an interrupted QoS 0 write.
+pub fn Client.flush(c: Client) needs { Io } fails { Error } {
+    let latest = std.sync.Shared.with_mutex(c.state) { mut s => s.session.latest() }
+    if !c.wait_for(.Flushed(latest), c.deadline())? { fail .Timeout { doing: "waiting for messages to be acknowledged", sent: true } }
+    let failure = std.sync.Shared.with_mutex(c.state) { mut s => s.session.take_failure() }
+    if failure is .Some(e) { fail e.clone() }
+}
+
+/// Subscribes to a topic, or a pattern with `+` for one level and `#` for the rest. Returns the
+/// QoS the broker granted, which can be lower than `qos`.
+///
+/// The subscription comes back by itself after a lost connection. `$share/name/filter` shares
+/// the messages between all clients that use the same name.
+pub fn Client.subscribe(c: Client, filter: str, qos: QoS, options: SubscribeOptions = SubscribeOptions {}) -> QoS needs { Io } fails { Error } {
+    let granted = c.subscribe_many([Subscription { filter: filter.clone(), qos, options }])?
+    match granted[0] {
+        .Ok(q) => q,
+        .Err(reason) => fail .Refused { reason, message: "" },
+    }
+}
+
+/// Subscribes to several filters in one request. The result has, for each, the QoS the broker
+/// granted or why it refused.
+pub fn Client.subscribe_many(c: Client, subscriptions: Vec<Subscription>) -> Vec<Result<QoS, ReasonCode>> needs { Io } fails { Error } {
+    let ticket = std.sync.Shared.with_mutex(c.state) { mut s => try s.session.subscribe(subscriptions) }?
+    let reasons = c.finish(ticket, c.deadline(), "subscribing")?
+    [if reason.is_error() { Result<QoS, ReasonCode>.Err(reason) } else { .Ok(QoS.from_value(reason.value()) ?? .AtMostOnce) } for reason in reasons]
+}
+
+/// Ends a subscription. `filter` must be the same text that was subscribed to.
+pub fn Client.unsubscribe(c: Client, filter: str) needs { Io } fails { Error } {
+    let ticket = std.sync.Shared.with_mutex(c.state) { mut s => try s.session.unsubscribe([filter.clone()]) }?
+    for reason in c.finish(ticket, c.deadline(), "unsubscribing")? { if reason.is_error() { fail .Refused { reason, message: "" } } }
+}
+
+/// The next message, waiting for it as long as it takes.
+///
+/// It counts as acknowledged from here on, unless `manual_acks` is set. Several tasks can wait,
+/// and each message goes to one of them.
+pub fn Client.recv(c: Client) -> Message needs { Io } fails { Error } {
+    loop { if c.next_message(.None)? is .Some(m) { break m.clone() } }
+}
+
+/// The next message, or `.None` if none comes within `timeout_ms`. 0 only looks.
+pub fn Client.recv_timeout(c: Client, timeout_ms: u64) -> Option<Message> needs { Io } fails { Error } {
+    c.next_message(.Some(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, MS))))?
+}
+
+priv fn Client.next_message(c: Client, until: Option<u64>) -> Option<Message> needs { Io } fails { Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        let (found, serve) = std.sync.Shared.with_mutex(c.state) { mut s =>
+            let full = s.session.is_full()
+            let m = s.session.take_message()
+            // Acknowledgements leave together while messages come in quickly.
+            (m, full || s.session.has_output() && !s.session.has_message() || now > s.served_ns + SERVE_EVERY_NS)
+        }
+        if found is .Some(_) {
+            if serve { c.serve_once()? }
+            return found
+        }
+        if !c.wait_for(.Message, until)? { return .None }
+    }
+}
+
+/// Acknowledges a message, if `manual_acks` is set. Until then the broker keeps it, and sends it
+/// again to the next connection of the session. Workers can finish in any order. Each QoS sends
+/// acknowledgements in arrival order, so an unfinished message holds up later ones.
+///
+/// Ignores QoS 0, stale receipts and receipts from other clients.
+pub fn Client.ack(c: Client, message: Message) needs { Io } fails { Error } {
+    std.sync.Shared.with_mutex(c.state) { mut s => s.session.acknowledge(message) }
+    c.serve_once()?
+}
+
+pub fn Client.status(c: Client) -> Status {
+    std.sync.Shared.with_mutex(c.state) { mut s =>
+        Status {
+            connected: s.session.is_connected(),
+            reconnects: std.u64.saturating_sub(s.connections, 1),
+            unacknowledged: s.session.unacknowledged(),
+            dropped: s.session.dropped,
+            last_error: s.last_error.clone(),
+        }
+    }
+}
+
+/// Says goodbye to the broker and closes the connection. The broker doesn't publish the will.
+///
+/// Messages that weren't acknowledged are given up: call [[Client.flush]] first if they matter.
+pub fn Client.close(move c: Client) needs { Io } {
+    let Client { state, waker, .. } = move c
+    let State { session, link, waiters, .. } = sole_state(move state)
+    waiters.drain_with() { move w => call(move w) }
+    if move link is .Some(l) {
+        if session.is_connected() {
+            session.disconnect()
+            // The connection may be broken already. It ends either way.
+            say_goodbye(mut l, session.take_output()) ?? ()
+        }
+        internal.close_link(move l)
+    }
+    waker.release()
+}
+
+/// Writes what is left, for a second at most.
+priv fn say_goodbye(mut l: internal.Link, move last: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = std.sys.Clock.now() + CLOSE_LIMIT_NS
+    l.finish(until)?
+    l.send(move last)?
+    l.finish(until)?
+}
+
+priv fn sole_state(move shared: std.sync.Shared<std.sync.Mutex<State>>) -> State {
+    loop (cur: std.sync.Shared<std.sync.Mutex<State>> = move shared) {
+        match std.sync.Shared.try_unwrap_mutex(move cur) {
+            .Ok(state) => break state,
+            .Err(still) => continue(move still),
+        }
+    }
+}
+
+// ---- Serving the network ----
+
+priv fn Client.deadline(c: Client) -> Option<u64> needs { std.sys.Clock } {
+    if c.timeout_ms == 0 { .None } else { .Some(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(c.timeout_ms, MS))) }
+}
+
+/// Waits for the result of a request.
+priv fn Client.finish(c: Client, ticket: u64, until: Option<u64>, doing: str) -> Vec<ReasonCode> needs { Io } fails { Error } {
+    let waited = try c.wait_for(.Result(ticket), until)
+    if waited is .Ok(true) {
+        let result = std.sync.Shared.with_mutex(c.state) { mut s => s.session.take_result(ticket) }
+        return match move result {
+            .Some(.Ok(reasons)) => reasons,
+            .Some(.Err(e)) => fail e,
+            .None => [],
+        }
+    }
+    let sent = std.sync.Shared.with_mutex(c.state) { mut s => s.session.abandon(ticket) }
+    if waited is .Err(e) { fail e.clone() }
+    fail .Timeout { doing: doing.clone(), sent }
+}
+
+priv enum Step {
+    Met,
+    Expired,
+    Ended { error: Error },
+    /// No other task serves the network, so this one does.
+    Serve { link: internal.Link },
+    /// Another task does. Wait for the flag.
+    Park { id: u64, flag: std.sync.Shared<std.sync.WaitFlag> },
+}
+
+/// Waits until `want` is there, and serves the network meanwhile unless another task does.
+/// False if `until` came first.
+priv fn Client.wait_for(c: Client, want: Want, until: Option<u64>) -> bool needs { Io } fails { Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        let step = std.sync.Shared.with_mutex(c.state) { mut s => s.step(want, until, now) }
+        match move step {
+            .Met => return true,
+            .Expired => return false,
+            .Ended { error } => fail error,
+            .Serve { link } => {
+                let served = try c.serve(mut link, want, until)
+                c.give_back(move link)
+                if served is .Err(e) { fail e.clone() }
+            },
+            .Park { id, flag } => {
+                // The task that serves may sleep past what this one needs, such as a packet to send.
+                c.wake()
+                let left: Option<u64> = if until is .Some(t) { .Some(std.u64.saturating_sub(t, now)) } else { .None }
+                let _ = std.sync.Shared.with(flag) { f => f.wait_cancel(left) }
+                std.sync.Shared.with_mutex(c.state) { mut s => s.leave(id) }
+                std.sync.Shared.release(move flag)
+            },
+        }
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+    }
+}
+
+priv fn State.meets(s: State, want: Want) -> bool {
+    match want {
+        .Connected => s.session.is_connected(),
+        .Result(ticket) => s.session.has_result(ticket),
+        .Message => s.session.has_message(),
+        .Room => s.session.has_space(),
+        .Flushed(order) => s.session.is_flushed(order),
+        .Service => s.link is .Some(_) || !(s.duty is .Leaving),
+        .Nothing => false,
+    }
+}
+
+priv fn State.step(mut s: State, want: Want, until: Option<u64>, now: u64) -> Step {
+    if s.meets(want) { return .Met }
+    if s.ended is .Some(e) { return .Ended { error: e.clone() } }
+    let expired = until is .Some(t) && now >= t
+    // Even without time to wait, the network gets one look.
+    let looked = until is .Some(t) && s.served_ns >= t
+    if !(expired && looked) { if std.mem.replace(mut s.link, .None) is .Some(link) { return .Serve { link } } }
+    if expired { return .Expired }
+    s.last_waiter += 1
+    let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    s.waiters.push(Waiter { id: s.last_waiter, want, flag: flag.share() })
+    .Park { id: s.last_waiter, flag }
+}
+
+/// Removes a waiter that wasn't called.
+priv fn State.leave(mut s: State, id: u64) {
+    for i in 0..s.waiters.len() {
+        if s.waiters[i].id == id {
+            call(s.waiters.swap_remove(i) ?? return)
+            return
+        }
+    }
+}
+
+priv fn call(move w: Waiter) {
+    let Waiter { flag, .. } = move w
+    std.sync.Shared.with(flag) { f => f.notify_all() }
+    std.sync.Shared.release(move flag)
+}
+
+/// Calls everybody whose wish came true, or everybody if the client ended.
+priv fn State.call_waiters(mut s: State) {
+    let i: u64 = 0
+    while i < s.waiters.len() {
+        if s.ended is .Some(_) || s.meets(s.waiters[i].want) { call(s.waiters.swap_remove(i) ?? return) } else { i += 1 }
+    }
+}
+
+priv fn State.call_one(mut s: State) { if !s.waiters.is_empty() { call(s.waiters.swap_remove(0) ?? return) } }
+
+/// Puts the link back, and lets another waiting task take over.
+priv fn Client.give_back(c: Client, move link: internal.Link) needs { Io } {
+    let old = std.sync.Shared.with_mutex(c.state) { mut s =>
+        let old = std.mem.replace(mut s.link, .Some(link))
+        s.duty = .Awake
+        s.call_waiters()
+        s.call_one()
+        old
+    }
+    if move old is .Some(l) { internal.close_link(move l) }
+}
+
+/// Moves what can move without waiting, or makes sure that the task that serves will.
+priv fn Client.serve_once(c: Client) needs { Io } fails { Error } {
+    loop {
+        let (taken, duty) = std.sync.Shared.with_mutex(c.state) { mut s => s.take_link() }
+        if move taken is .Some(link) {
+            let served = try c.serve(mut link, .Nothing, .Some(0))
+            c.give_back(move link)
+            if served is .Err(e) { fail e.clone() }
+            return
+        }
+        match duty {
+            .Awake => return,
+            .Asleep => {
+                c.waker.wake()
+                return
+            },
+            // It is about to put the link back.
+            .Leaving => { let _ = c.wait_for(.Service, .None)? },
+        }
+    }
+}
+
+/// The link, or what the task that has it was doing. A sleeping one counts as woken from here on.
+priv fn State.take_link(mut s: State) -> (Option<internal.Link>, Duty) {
+    let duty = s.duty
+    if s.link is .None && duty is .Asleep { s.duty = .Awake }
+    (std.mem.replace(mut s.link, .None), duty)
+}
+
+/// Wakes the task that serves the network, if it sleeps.
+priv fn Client.wake(c: Client) {
+    let asleep = std.sync.Shared.with_mutex(c.state) { mut s =>
+        let asleep = s.link is .None && s.duty is .Asleep
+        if asleep { s.duty = .Awake }
+        asleep
+    }
+    if asleep { c.waker.wake() }
+}
+
+/// Only writes, which is all that a burst of messages needs most of the time. False if the network
+/// needs a proper look.
+priv fn Client.write_now(c: Client, now: u64) -> bool needs { Io } {
+    let taken = std.sync.Shared.with_mutex(c.state) { mut s => s.take_to_write(now) }
+    let .Some(link) = move taken else { return false }
+    if (try link.send_next()) is .Err(e) {
+        c.lose(mut link, e)
+    } else {
+        std.sync.Shared.with_mutex(c.state) { mut s => s.session.wrote(std.mem.replace(mut link.written, 0), now) }
+    }
+    c.give_back(move link)
+    true
+}
+
+/// The link, with everything that can be written now, if writing is all there is to do.
+priv fn State.take_to_write(mut s: State, now: u64) -> Option<internal.Link> {
+    if now >= s.served_ns + SERVE_EVERY_NS || !s.session.is_connected() { return .None }
+    let ready = if s.link is .Some(l) { l.open && l.is_flushed() } else { false }
+    if !ready { return .None }
+    s.session.pump(now)
+    if !s.session.has_output() { return .None }
+    let .Some(link) = std.mem.replace(mut s.link, .None) else { return .None }
+    link.next = s.session.take_output()
+    .Some(link)
+}
+
+/// What to do after a look at the state.
+priv struct Plan {
+    priv stop: bool = false,
+    /// Open a connection.
+    priv dial: bool = false,
+    /// There is something new to write.
+    priv again: bool = false,
+    /// When the state needs attention again, whatever the network does.
+    priv until: Option<u64> = .None,
+    /// Why the connection can't go on.
+    priv fault: Option<Error> = .None,
+}
+
+/// Rounds of a call that doesn't wait. A broker that never stops sending must not hold it up.
+priv const FEW_ROUNDS: u64 = 4
+
+/// Serves the network for all tasks until `want` is there or `until` has come.
+priv fn Client.serve(c: Client, mut l: internal.Link, want: Want, until: Option<u64>) needs { Io } fails { Error } {
+    // Whether the last look at the network found nothing to read.
+    let quiet = false
+    let rounds: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let cancelled = std.tasks.scope_cancelled()
+        let hurry = cancelled || rounds >= FEW_ROUNDS
+        let plan = std.sync.Shared.with_mutex(c.state) { mut s => s.turn(mut l, want, if cancelled { .Some(0) } else { until }, now, quiet, hurry) }
+        rounds += 1
+        if plan.fault is .Some(e) {
+            c.lose(mut l, e)
+            quiet = false
+            continue
+        }
+        if plan.again {
+            let sent = if plan.stop { try l.send_next() } else { try l.send(std.mem.replace(mut l.next, std.bytes.Bytes.new())) }
+            if sent is .Err(e) {
+                c.lose(mut l, e)
+                if plan.stop { return }
+                quiet = false
+                continue
+            }
+        }
+        if plan.stop { return }
+        if plan.dial {
+            if (try l.start()) is .Err(e) { c.lose(mut l, e) }
+            quiet = false
+            continue
+        }
+        if quiet && !plan.again {
+            l.wait(plan.until)?
+        }
+        match (try exchange(mut l)) {
+            .Ok(read) => quiet = !read,
+            .Err(e) => {
+                c.lose(mut l, e)
+                quiet = false
+            },
+        }
+    }
+}
+
+/// Lets the session see what arrived and what time it is, and collects what it wants to send.
+priv fn State.turn(mut s: State, mut l: internal.Link, want: Want, until: Option<u64>, now: u64, quiet: bool, hurry: bool) -> Plan {
+    s.served_ns = now
+    s.duty = .Awake
+    s.session.wrote(std.mem.replace(mut l.written, 0), now)
+    if s.ended is .Some(_) {
+        s.duty = .Leaving
+        return Plan { stop: true }
+    }
+    let plan = Plan { until }
+    if l.is_closed() {
+        plan.dial = now >= s.retry_ns
+        plan.until = earliest(until, .Some(s.retry_ns))
+    } else if l.open {
+        if (try s.take_packets(mut l, want, now, quiet)) is .Err(e) { return Plan { fault: .Some(e.clone()) } }
+        s.session.pump(now)
+        if l.is_flushed() && s.session.has_output() {
+            l.next = s.session.take_output()
+            plan.again = true
+        }
+        plan.until = earliest(until, s.session.next_timer())
+    } else {
+        plan.until = earliest(until, .Some(l.address_until))
+    }
+    if !l.is_closed() && !s.session.is_connected() {
+        if now >= l.attempt_until { return Plan { fault: .Some(.Timeout { doing: "connecting to ${internal.address(l.config)}", sent: false }) } }
+        plan.until = earliest(plan.until, .Some(l.attempt_until))
+    }
+    s.call_waiters()
+    let expired = until is .Some(t) && now >= t
+    plan.stop = s.meets(want) || (expired && (hurry || quiet && !plan.again && !plan.dial))
+    s.duty = if plan.stop { .Leaving } else if quiet && !plan.again && !plan.dial { .Asleep } else { .Awake }
+    plan
+}
+
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, other) => other,
+    }
+}
+
+/// Hands every packet that arrived to the session.
+priv fn State.take_packets(mut s: State, mut l: internal.Link, want: Want, now: u64, quiet: bool) fails { Error } {
+    if s.session.is_offline() { s.session.connect(now) }
+    let before = s.session.is_connected()
+    let at: u64 = 0
+    l.unread = false
+    let max = l.config.max_packet_size.to_u64()
+    defer l.input.consume(at)
+    loop {
+        let rest = l.input.view_range(at, l.input.len())
+        // Leave a reliable PUBLISH on the link until a receiver frees space. Other calls
+        // can still handle control packets, and excess QoS 0 deliveries are counted.
+        if s.session.is_full() && !rest.is_empty() && rest[0] >> 4 == 3 && (want is .Message || (rest[0] & 6) != 0) {
+            l.unread = true
+            break
+        }
+        // Other protocols would look like the start of a long packet, and time out.
+        if !rest.is_empty() && rest[0] != internal.CONNACK && !s.session.is_connected() { fail .Protocol("it doesn't speak MQTT") }
+        let .Some(frame) = internal.next_frame(rest, max)? else { break }
+        if rest.len() < frame.length { break }
+        s.session.receive(rest[0..frame.length], now)?
+        at += frame.length
+    }
+    if !before && s.session.is_connected() {
+        s.connections += 1
+        s.online_ns = now
+    }
+    if quiet { s.session.check_time(now)? }
+}
+
+/// Moves bytes both ways without waiting, or goes on with setting up the connection. Returns
+/// whether that brought anything to look at.
+priv fn exchange(mut l: internal.Link) -> bool needs { Io } fails { Error } {
+    if !l.open { return if l.is_closed() { false } else { l.advance()? } }
+    let sent = try l.flush()
+    if l.unread { sent?; return false }
+    let read = l.fill()?
+    // Reading comes first, because the broker's reason may be waiting there.
+    if !read && sent is .Err(e) { fail e.clone() }
+    read
+}
+
+/// Gives up the connection because of `why`, and decides if and when there will be another.
+priv fn Client.lose(c: Client, mut l: internal.Link, why: Error) needs { Io } {
+    let now = std.sys.Clock.now()
+    let random: [u8; 8] = [0u8; 8]
+    internal.fill_random(mut random) ?? ()
+    let last = std.sync.Shared.with_mutex(c.state) { mut s =>
+        // A read can fail in the same exchange that finished a write.
+        s.session.wrote(std.mem.replace(mut l.written, 0), now)
+        s.session.farewell()
+    }
+    if l.open && l.is_flushed() && !last.is_empty() {
+        l.next = last
+        l.send_next() ?? ()
+    }
+    l.hang_up()
+    std.sync.Shared.with_mutex(c.state) { mut s =>
+        s.session.connection_lost("$why")
+        if s.online_ns != 0 && now >= s.online_ns + STABLE_NS { s.attempts = 0 }
+        s.online_ns = 0
+        let first = std.u64.saturating_mul(l.config.reconnect_min_ms, 1u64 << std.num.min(s.attempts, 30))
+        let most = std.u64.saturating_mul(std.num.min(first, l.config.reconnect_max_ms), MS)
+        // Between half and all of it, so that many clients don't come back at the same moment.
+        s.retry_ns = std.u64.saturating_add(now, most / 2 + std.bytes.load_u64_le(random, 0) % (most / 2 + 1))
+        s.attempts += 1
+        if s.connections == 0 || !l.config.reconnect || is_final(why) { s.ended = .Some(why.clone()) }
+        s.last_error = .Some(why.clone())
+        s.call_waiters()
+    }
+}
+
+/// True if connecting again would fail the same way, or do harm.
+priv fn is_final(e: Error) -> bool {
+    match e {
+        .ConnectionRefused { reason, .. } => match reason {
+            // Trouble that can pass.
+            .UnspecifiedError | .ImplementationSpecificError | .ServerUnavailable | .ServerBusy | .ServerShuttingDown | .QuotaExceeded | .ConnectionRateExceeded
+            | .UseAnotherServer | .MessageRateTooHigh | .Other(_) => false,
+            _ => true,
+        },
+        // Somebody else uses the same client id. Coming back would throw them out, and so on.
+        .Disconnected { reason: .SessionTakenOver, .. } => true,
+        .Config(_) => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,128 @@
+/// The client's side of a WebSocket (RFC 6455), as far as MQTT needs it: binary messages both
+/// ways, pings and goodbyes. Does no I/O.
+namespace mqtt.internal
+
+priv const CONTINUATION: u8 = 0
+pub const BINARY: u8 = 2
+priv const CLOSE: u8 = 8
+priv const PING: u8 = 9
+pub const PONG: u8 = 10
+
+/// The longest answer to an upgrade request that is read.
+priv const MAX_UPGRADE_LEN: u64 = 16_384
+
+/// What is left of the frame that is being read.
+pub struct WebSocket {
+    /// Payload bytes of the current data frame that are still to come.
+    priv missing: u64 = 0,
+    /// Inside a message of several frames.
+    priv open: bool = false,
+    /// The payload of the latest ping, until it is sent back in a PONG.
+    pub ping: Option<Vec<u8>> = .None,
+}
+
+/// The HTTP request that starts a WebSocket. `key` is 16 random bytes in Base64.
+pub fn upgrade_request(host: str, path: str, key: str) -> str {
+    "GET $path HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+}
+
+/// Checks the answer to [[upgrade_request]] at the start of `bytes`, and returns its length, or
+/// `.None` if it isn't all there yet.
+pub fn read_upgrade(bytes: [u8], key: str) -> Option<u64> fails { mqtt.Error } {
+    let end = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n")
+    if end == bytes.len() {
+        if end > MAX_UPGRADE_LEN { fail not_websocket("its answer is too long") }
+        return .None
+    }
+    let head = std.text.from_utf8_lossy(bytes[0..end])
+    let lines = head.split("\r\n")
+    if !lines[0].starts_with("HTTP/1.1 101") {
+        // Only the number: the rest is up to the server, and may be anything.
+        let status: str = if head.len() >= 12 && head.is_char_boundary(9) && head.is_char_boundary(12) { head[9..12] } else { "???" }
+        fail .Network { address: "WebSocket", reason: "the server answered with HTTP status $status", sent: false }
+    }
+    let upgrade = false
+    let connection = false
+    let accept = false
+    let protocol = false
+    for line in lines.view_of()[1..] {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon == line.len() { fail not_websocket("its answer isn't HTTP") }
+        let name = std.text.lower(line[0..colon])
+        let value: str = line[colon + 1..].trim()
+        match name {
+            "upgrade" => upgrade = std.text.lower(value) == "websocket",
+            "connection" => connection = [part.trim() for part in std.text.lower(value).split(",")].contains("upgrade"),
+            "sec-websocket-accept" => accept = value == accept_key(key),
+            "sec-websocket-protocol" => protocol = value == "mqtt",
+            _ => (),
+        }
+    }
+    if !upgrade || !connection || !accept { fail not_websocket("it didn't agree to a WebSocket") }
+    if !protocol { fail not_websocket("it doesn't speak MQTT over WebSocket") }
+    .Some(end + 4)
+}
+
+priv fn not_websocket(why: str) -> mqtt.Error { .Protocol(why.clone()) }
+
+/// What a server must answer to `key`. This proves that it understood, not who it is.
+pub fn accept_key(key: str) -> str { std.enc.base64_str(std.crypto.sha1(key.concat("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard) }
+
+/// Appends one whole frame. Clients must mask what they send, with a new random `mask` each time.
+pub fn push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8], mask: [u8; 4]) {
+    let n = payload.len()
+    out.push_byte(0x80 | opcode)
+    if n < 126 { out.push_byte(0x80 | n.to_u8()) }
+    else if n < 65_536 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(mask)
+    out.reserve(n)
+    for i in 0..n { out.push_byte(payload[i] ^ mask[i & 3]) }
+}
+
+/// Moves the payload of the frames in `input` to `out`, as far as it has arrived.
+pub fn WebSocket.unframe(mut ws: WebSocket, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { mqtt.Error } {
+    let at: u64 = 0
+    loop {
+        if ws.missing > 0 {
+            let n = std.num.min(ws.missing, input.len() - at)
+            out.push_bytes(input.view_range(at, at + n))
+            at += n
+            ws.missing -= n
+        }
+        let rest = input.view_range(at, input.len())
+        if ws.missing > 0 || rest.len() < 2 { break }
+        let opcode = rest[0] & 0x0f
+        let last = (rest[0] & 0x80) != 0
+        if (rest[0] & 0x70) != 0 || (rest[1] & 0x80) != 0 { fail .Protocol("a WebSocket frame has bits set that must be 0") }
+        let short = rest[1].to_u64()
+        let header: u64 = if short < 126 { 2 } else if short == 126 { 4 } else { 10 }
+        let control = opcode >= 8
+        if control && (!last || short > 125) { fail .Protocol("a WebSocket control frame is split or too long") }
+        if rest.len() < header { break }
+        let length = if short < 126 { short } else if short == 126 { std.bytes.load_u16_be(rest, 2).to_u64() } else { std.bytes.load_u64_be(rest, 2) }
+        if (header == 4 && length < 126) || (header == 10 && length < 65_536) { fail .Protocol("a WebSocket length uses more bytes than it needs") }
+        if (length >> 63) != 0 { fail .Protocol("a WebSocket length is out of range") }
+        match opcode {
+            CONTINUATION if ws.open => (),
+            BINARY if !ws.open => (),
+            CLOSE => fail .Network { address: "WebSocket", reason: "the broker closed the connection", sent: true },
+            PING | PONG => {
+                if rest.len() < header + length { break }
+                if opcode == PING { ws.ping = .Some(rest[header..header + length].to_vec()) }
+                at += header + length
+                continue
+            },
+            _ => fail .Protocol("a WebSocket frame isn't binary, or out of place"),
+        }
+        ws.open = !last
+        ws.missing = length
+        at += header
+    }
+    input.consume(at)
+}

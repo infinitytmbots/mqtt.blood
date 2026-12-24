@@ -1,0 +1,226 @@
+/// The client on a fake broker: calls, tasks that share it, and lost connections.
+namespace mqtt.tests
+
+priv fn quick() -> mqtt.Config { mqtt.Config { host: "fake", reconnect_min_ms: 1, reconnect_max_ms: 5, timeout_ms: 2_000 } }
+
+priv fn at(qos: mqtt.QoS) -> mqtt.PublishOptions { mqtt.PublishOptions { qos } }
+
+test "a message goes out and comes back, at every QoS and with both versions" {
+    provide { std.sys.Host } {
+        for version in [mqtt.Version.V5, .V3_1_1] {
+            let fake = mqtt.Fake.with_config(mqtt.Config { version, ..quick() })?
+            defer fake.close()
+            let client = fake.client()
+            assert client.subscribe("a/+", .ExactlyOnce)? is .ExactlyOnce
+            for qos in [mqtt.QoS.AtMostOnce, .AtLeastOnce, .ExactlyOnce] {
+                client.publish("a/b", "hello", at(qos))?
+                let m = client.recv()?
+                assert m.topic == "a/b" && m.text()? == "hello" && m.qos == qos
+            }
+            assert client.recv_timeout(0)? is .None && client.status().unacknowledged == 0 && client.status().connected
+        }
+    }
+}
+
+test "waiting for a message ends when time is up" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(quick())?
+        defer fake.close()
+        let started = std.sys.Clock.now()
+        assert fake.client().recv_timeout(30)? is .None
+        let took = std.sys.Clock.now() - started
+        assert took >= 30_000_000 && took < 1_000_000_000
+    }
+}
+
+test "try_publish and flush" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(mqtt.Config { send_queue: 50, ..quick() })?
+        defer fake.close()
+        for i in 0..500 { fake.client().try_publish("n", "$i", at(.AtLeastOnce))? }
+        fake.client().flush()?
+        let all = fake.published()
+        assert all.len() == 500
+        for i in 0..500 { assert all[i].text()? == "$i" }
+        fake.refuse("secret/#", .NotAuthorized)
+        fake.client().try_publish("secret/x", "1", at(.AtLeastOnce))?
+        assert (try fake.client().flush()) is .Err(.Refused { reason: .NotAuthorized, .. })
+        fake.client().flush()?
+    }
+}
+
+test "publish_via_queue waits for space, keeps the order, and gives up in time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for size in [1u64, 7] {
+            let fake = mqtt.Fake.with_config(mqtt.Config { send_queue: size, ..quick() })?
+            defer fake.close()
+            for i in 0..300 { fake.client().publish_via_queue("n", "$i", at(.ExactlyOnce))? }
+            fake.client().flush()?
+            let all = fake.published()
+            assert all.len() == 300 && fake.client().status().unacknowledged == 0
+            for i in 0..300 { assert all[i].text()? == "$i" }
+            // Four tasks next to one that receives.
+            let done = std.sync.Atomic.new(false)
+            let _ = all {
+                {
+                    std.tasks.par_for([0u64, 1, 2, 3]) { _task => for _ in 0..100 { fake.client().publish_via_queue("p", "x", at(.AtLeastOnce)) ?? () } }
+                    fake.client().flush()?
+                    done.store(true, .Release)
+                },
+                { while !done.load(.Acquire) { let _ = fake.client().recv_timeout(5)? } },
+            }
+            let _ = std.sync.Atomic.into_inner(move done)
+            assert fake.published().len() == 700
+        }
+        let gone = mqtt.Fake.with_config(mqtt.Config { send_queue: 1, timeout_ms: 50, reconnect_min_ms: 60_000, reconnect_max_ms: 60_000, ..quick() })?
+        defer gone.close()
+        gone.disconnect()
+        gone.client().publish_via_queue("a", "1", at(.AtLeastOnce))?
+        assert (try gone.client().publish_via_queue("a", "2", at(.AtLeastOnce))) is .Err(.Timeout { sent: false, .. })
+    }
+}
+
+/// Returns in two tasks at the same time.
+priv fn meet(ready: std.sync.Atomic<u64>) {
+    let _ = ready.fetch_add(1, .SeqCst)
+    while ready.load(.SeqCst) < 2 { () }
+}
+
+test "a message queued while the serving task leaves is still sent at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..20 {
+            let fake = mqtt.Fake.with_config(quick())?
+            defer fake.close()
+            let client = fake.client()
+            for i in 0u64..200 {
+                let ready = std.sync.Atomic.new(0u64)
+                let _ = all {
+                    {
+                        meet(ready)
+                        let _ = client.recv_timeout(0)?
+                    },
+                    {
+                        meet(ready)
+                        // A little later each time, to hit every moment of the other call.
+                        for _ in 0..i % 100 { let _ = ready.load(.SeqCst) }
+                        client.try_publish("a", "x")?
+                    },
+                }
+                let _ = std.sync.Atomic.into_inner(move ready)
+                // Nobody calls the client now, so the message must be out already.
+                assert fake.published().len() == i + 1
+            }
+        }
+    }
+}
+
+test "refusals reach the call they belong to" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(quick())?
+        defer fake.close()
+        fake.refuse("secret/#", .NotAuthorized)
+        assert (try fake.client().publish("secret/x", "1", at(.ExactlyOnce))) is .Err(.Refused { reason: .NotAuthorized, .. })
+        assert (try fake.client().subscribe("secret/#", .AtMostOnce)) is .Err(.Refused { reason: .NotAuthorized, .. })
+        let both = fake.client().subscribe_many([mqtt.Subscription { filter: "a", qos: .AtLeastOnce }, mqtt.Subscription { filter: "secret/#" }])?
+        assert both[0] is .Ok(.AtLeastOnce) && both[1] is .Err(.NotAuthorized)
+        assert (try fake.client().publish("a/#", "1")) is .Err(.Argument(_))
+        fake.client().unsubscribe("a")?
+        assert (try fake.client().subscribe_many([])) is .Err(.Argument(_)) && fake.subscriptions().is_empty()
+    }
+}
+
+test "after a lost connection, subscriptions come back and messages go out" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(quick())?
+        defer fake.close()
+        let client = fake.client()
+        let _ = client.subscribe("a", .AtLeastOnce)?
+        for round in 1u64..4 {
+            fake.disconnect()
+            client.publish("a", "$round", at(.AtLeastOnce))?
+            assert client.recv()?.text()? == "$round"
+            assert client.status().reconnects == round && client.status().last_error is .Some(.Network { .. })
+        }
+        assert fake.subscriptions().len() == 1
+    }
+}
+
+test "without reconnecting, a lost connection ends the client" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(mqtt.Config { reconnect: false, ..quick() })?
+        defer fake.close()
+        fake.disconnect()
+        for _ in 0..2 { assert (try fake.client().recv()) is .Err(.Network { .. }) }
+        assert (try fake.client().try_publish("a", "1")) is .Err(.Network { .. })
+        assert (try fake.client().publish("a", "1")) is .Err(.Network { .. })
+        assert !fake.client().status().connected
+    }
+}
+
+test "manual acknowledgements through the client" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.with_config(mqtt.Config { manual_acks: true, receive_maximum: 1, ..quick() })?
+        defer fake.close()
+        fake.publish("a", "1", at(.AtLeastOnce))
+        let _ = fake.client().subscribe("a", .AtLeastOnce)?
+        let m = fake.client().recv()?
+        fake.client().ack(m)?
+        fake.publish("a", "2", at(.AtLeastOnce))
+        assert fake.client().recv()?.text()? == "2"
+    }
+}
+
+test "many tasks publish on one client while another receives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = mqtt.Fake.with_config(quick())?
+        defer fake.close()
+        let client = fake.client()
+        let _ = client.subscribe("t/#", .ExactlyOnce)?
+        let got = scope {
+            let receiver = fork {
+                let seen: std.Set<str> = std.Set.new()
+                while seen.len() < 400 { let _ = seen.insert(client.recv()?.text() ?? "") }
+                seen.len()
+            }
+            std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7]) { task =>
+                for i in 0u64..50 { client.publish("t/$task", "$task-$i", at(if i % 2 == 0 { .AtLeastOnce } else { .ExactlyOnce })) ?? () }
+            }
+            std.tasks.Task.join(move receiver)?
+        }
+        assert got == 400 && client.status().unacknowledged == 0
+    }
+}
+
+test "a cancelled task stops waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = mqtt.Fake.with_config(quick())?
+        defer fake.close()
+        let client = fake.client()
+        let started = std.sys.Clock.now()
+        // One serves the network, the other is parked.
+        let stopped = try {
+            with_timeout(std.time.millis(50)) { let _ = all { client.recv()?, client.recv()? } }
+            false
+        } catch { std.tasks.Timeout { .. } | mqtt.Error.Cancelled => true, _ => ? }
+        assert stopped && std.sys.Clock.now() - started < 1_000_000_000
+        // The client still works.
+        client.publish("a", "1", at(.AtLeastOnce))?
+    }
+}
+
+test "run serves a publisher until cancelled and leaves the client usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = mqtt.Fake.with_config(quick())?
+        defer fake.close()
+        let client = fake.client()
+        let result: Result<(), mqtt.Error> = scope {
+            let serving = fork { client.run() ?? () }
+            let result = try client.publish("events", "first", at(.ExactlyOnce))
+            serving.cancel()
+            result
+        }
+        assert result is .Ok(_)
+        client.publish("events", "second", at(.AtLeastOnce))?
+        assert fake.published().len() == 2
+    }
+}

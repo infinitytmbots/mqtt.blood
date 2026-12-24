@@ -1,0 +1,35 @@
+/// Topic names and filters, checked against section 4.7 of the specification.
+namespace mqtt.tests
+
+priv fn topic_ok(topic: str) -> bool { (try mqtt.internal.check_topic(topic)) is .Ok(_) }
+
+priv fn filter_ok(filter: str) -> bool { (try mqtt.internal.check_filter(filter)) is .Ok(_) }
+
+test "topic names: not empty, no wildcards, no null character" {
+    for good in ["a", "/", "a/b", " ", "/finance", "a//b", "$$SYS/x", "é"] { assert topic_ok(good) }
+    for bad in ["", "+", "#", "a/#", "a+b", "a\0b"] { assert !topic_ok(bad) }
+    assert topic_ok("x".repeat(65_535)) && !topic_ok("x".repeat(65_536))
+}
+
+test "MQTT-4.7.1-1 and 4.7.1-2: where wildcards may stand" {
+    for good in ["#", "+", "/", "sport/tennis/player1/#", "+/tennis/#", "sport/+/player1", "/+", "+/+", "a//#"] { assert filter_ok(good) }
+    for bad in ["", "sport/tennis#", "sport/tennis/#/ranking", "sport+", "+a", "#/a", "##", "a/+b/c", "a\0"] { assert !filter_ok(bad) }
+}
+
+test "MQTT-4.8.2-1 and 4.8.2-2: shared subscriptions have a name and a filter" {
+    for good in ["$$share/group/a/#", "$$share/g/+", "$$share/g//", "$$shared/x", "$$share2"] { assert filter_ok(good) }
+    for bad in ["$$share", "$$share/", "$$share/g", "$$share/g/", "$$share//a", "$$share/g+/a", "$$share/#/a", "$$share/g/a#"] { assert !filter_ok(bad) }
+}
+
+test "the specification's examples of what matches" {
+    for (filter, topic) in [
+        ("sport/tennis/player1/#", "sport/tennis/player1"), ("sport/tennis/player1/#", "sport/tennis/player1/ranking"),
+        ("sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon"), ("sport/#", "sport"), ("#", "a/b"), ("#", "/"),
+        ("sport/tennis/+", "sport/tennis/player1"), ("sport/+", "sport/"), ("+/+", "/finance"), ("/+", "/finance"), ("+", "finance"),
+        ("$$SYS/#", "$$SYS/a"), ("$$SYS/monitor/+", "$$SYS/monitor/Clients"), ("a/b", "a/b"), ("a//b", "a//b"), ("$$share/g/a/+", "a/b"),
+    ] { assert mqtt.matches(filter, topic) }
+    for (filter, topic) in [
+        ("sport/tennis/+", "sport/tennis/player1/ranking"), ("sport/+", "sport"), ("+", "/finance"), ("#", "$$SYS/a"), ("+/monitor/Clients", "$$SYS/monitor/Clients"),
+        ("a/b", "a/B"), ("a/b", "a/b/"), ("a/b/", "a/b"), ("a", "ab"), ("ab", "a"), ("a/+/c", "a/b"), ("a/b/#", "a"), ("$$share/g/#", "$$SYS/a"),
+    ] { assert !mqtt.matches(filter, topic) }
+}

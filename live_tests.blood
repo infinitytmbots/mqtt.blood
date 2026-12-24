@@ -1,0 +1,446 @@
+/// Real brokers. `.github/scripts/integration.sh` starts one and sets the addresses; without them
+/// these tests do nothing.
+namespace mqtt.live
+
+priv fn address(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
+
+/// False if a broker was started, but the script didn't say where it is. Skipping is only right
+/// without one.
+priv fn is_set_up(url: Option<str>) -> bool needs { std.sys.Env } { url is .Some(_) || address("MQTT_TEST_BROKER") is .None }
+
+priv fn random_name(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno } { prefix.concat(std.enc.hex_str(std.sys.Random.bytes(6)?)) }
+
+priv fn config(url: str, version: mqtt.Version = .V5) -> mqtt.Config from {} needs { std.sys.Random } fails { mqtt.Error, std.os.Errno } {
+    let c = mqtt.Config.from_url(url)?
+    c.client_id = random_name("live-")?
+    c.version = version
+    c.timeout_ms = 10_000
+    c.reconnect_min_ms = 20
+    c.reconnect_max_ms = 200
+    c
+}
+
+priv fn at(qos: mqtt.QoS) -> mqtt.PublishOptions { mqtt.PublishOptions { qos } }
+
+/// Why connecting fails, if it does.
+priv fn connect_error(c: mqtt.Config) -> Option<mqtt.Error> needs { mqtt.Io } {
+    match (try mqtt.Client.connect_with(c)) {
+        .Ok(client) => {
+            client.close()
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Texts of the messages that come until nothing does for a while.
+priv fn drain(client: mqtt.Client, quiet_ms: u64) -> Vec<str> needs { mqtt.Io } fails { mqtt.Error } {
+    let out: Vec<str> = []
+    while client.recv_timeout(quiet_ms)? is .Some(m) { out.push(m.text() ?? "?") }
+    out
+}
+
+priv fn round_trip(c: mqtt.Config) -> bool needs { mqtt.Io } fails { mqtt.Error, std.os.Errno } {
+    let client = mqtt.Client.connect_with(c)?
+    defer client.close()
+    let topic = random_name("t/")?
+    let _ = client.subscribe(topic, .ExactlyOnce)?
+    for qos in [mqtt.QoS.AtMostOnce, .AtLeastOnce, .ExactlyOnce] {
+        let big = "x".repeat(200_000)
+        client.publish(topic, big, at(qos))?
+        client.publish(topic, "", at(qos))?
+        let .Some(first) = client.recv_timeout(5_000)? else { return false }
+        let .Some(second) = client.recv_timeout(5_000)? else { return false }
+        if first.payload.len() != 200_000 || first.qos != qos || !second.payload.is_empty() { return false }
+    }
+    client.unsubscribe(topic)?
+    client.publish(topic, "late", at(.AtLeastOnce))?
+    client.recv_timeout(200)? is .None && client.status().reconnects == 0
+}
+
+test "live: every transport, with both versions" {
+    provide { std.sys.Host } {
+        assert is_set_up(address("MQTT_TEST_URL"))
+        for name in ["MQTT_TEST_URL", "MQTT_TEST_LOGIN", "MQTT_TEST_TLS", "MQTT_TEST_WS", "MQTT_TEST_WSS"] {
+            let .Some(url) = address(name) else { continue }
+            for version in [mqtt.Version.V5, .V3_1_1] {
+                let c = config(url, version)?
+                c.tls_ca_file = address("MQTT_TEST_CA") ?? ""
+                assert round_trip(c)?
+            }
+        }
+    }
+}
+
+test "live: refused logins and certificates" {
+    provide { std.sys.Host } {
+        assert is_set_up(address("MQTT_TEST_TLS"))
+        if address("MQTT_TEST_LOGIN") is .Some(url) {
+            for version in [mqtt.Version.V5, .V3_1_1] {
+                let c = config(url, version)?
+                c.password = .Some(std.bytes.of_str("wrong"))
+                assert connect_error(c) is .Some(.ConnectionRefused { reason, .. }) && (reason is .NotAuthorized | .BadUserNameOrPassword)
+            }
+        }
+        let found = address("MQTT_TEST_TLS")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        // Nobody vouches for the test's own authority.
+        let c = config(url)?
+        assert connect_error(c) is .Some(.Tls { .. })
+        // The certificate is for another name.
+        c.tls_ca_file = address("MQTT_TEST_CA") ?? ""
+        c.host = "127.0.0.1"
+        assert connect_error(c) is .Some(.Tls { .. })
+        // TLS to a port that doesn't speak it, and the other way round.
+        let plain = mqtt.Config.from_url(address("MQTT_TEST_URL") ?? "")?
+        c.port = plain.port
+        c.connect_timeout_ms = 2_000
+        assert connect_error(c) is .Some(_)
+        let other = config(url)?
+        other.transport = .Tcp
+        other.connect_timeout_ms = 2_000
+        assert connect_error(other) is .Some(_)
+    }
+}
+
+test "live: properties, retained messages and subscribe options" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let c = config(url)?
+        c.topic_alias_maximum = 10
+        c.auto_topic_alias = true
+        let client = mqtt.Client.connect_with(c)?
+        defer client.close()
+        let topic = random_name("p/")?
+        let properties = mqtt.Properties {
+            payload_format_indicator: true,
+            message_expiry_interval: .Some(100),
+            content_type: .Some("text/plain"),
+            response_topic: .Some("answers"),
+            correlation_data: .Some([0u8, 1, 255]),
+            user_properties: [mqtt.UserProperty { name: "a", value: "1" }, mqtt.UserProperty { name: "a", value: "é" }],
+        }
+        client.publish(topic, "kept", mqtt.PublishOptions { qos: .AtLeastOnce, retain: true, properties: properties.clone() })?
+        let options = mqtt.SubscribeOptions { subscription_identifier: .Some(77), retain_as_published: true }
+        let _ = client.subscribe(topic, .AtLeastOnce, options)?
+        let .Some(m) = client.recv_timeout(5_000)? else { assert false; return }
+        assert m.retain && m.text()? == "kept"
+        let want = mqtt.Properties { message_expiry_interval: m.properties.message_expiry_interval, subscription_identifiers: [77], ..properties }
+        assert m.properties == want && (m.properties.message_expiry_interval ?? 0) > 90
+        // Several messages on one topic go through both alias tables.
+        for i in 0..5 { client.publish(topic, "$i", at(.AtLeastOnce))? }
+        assert drain(client, 300)? == ["0", "1", "2", "3", "4"]
+        // An empty message removes the kept one.
+        client.publish(topic, "", mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+        let _ = drain(client, 300)?
+        client.unsubscribe(topic)?
+        let _ = client.subscribe(topic, .AtLeastOnce, mqtt.SubscribeOptions { no_local: true })?
+        client.publish(topic, "own", at(.AtLeastOnce))?
+        assert drain(client, 300)?.is_empty()
+    }
+}
+
+test "live: a shared subscription gives each message to one client" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let a = mqtt.Client.connect_with(config(url)?)?
+        defer a.close()
+        let b = mqtt.Client.connect_with(config(url)?)?
+        defer b.close()
+        let topic = random_name("s/")?
+        let _ = a.subscribe("$$share/group/$topic", .AtLeastOnce)?
+        let _ = b.subscribe("$$share/group/$topic", .AtLeastOnce)?
+        for i in 0..20 { a.publish(topic, "$i", at(.AtLeastOnce))? }
+        let first = drain(a, 300)?
+        let second = drain(b, 300)?
+        assert first.len() + second.len() == 20 && !first.is_empty() && !second.is_empty()
+    }
+}
+
+test "live: the will is published when the connection breaks, not when it is closed" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let watcher = mqtt.Client.connect_with(config(url)?)?
+        defer watcher.close()
+        let topic = random_name("w/")?
+        let _ = watcher.subscribe(topic, .AtLeastOnce)?
+        let c = config(url)?
+        c.will = .Some(mqtt.Will { topic: topic.clone(), payload: std.bytes.of_str("gone"), qos: .AtLeastOnce })
+        mqtt.Client.connect_with(c)?.close()
+        assert watcher.recv_timeout(300)? is .None
+        // A second client with the same id takes the first one's place.
+        let first = mqtt.Client.connect_with(c)?
+        defer first.close()
+        let again = c.clone()
+        again.will = .None
+        let second = mqtt.Client.connect_with(again)?
+        defer second.close()
+        assert watcher.recv_timeout(5_000)? is .Some(m) && m.text()? == "gone"
+        // The first one says so, and stays away.
+        assert (try first.recv_timeout(5_000)) is .Err(.Disconnected { reason: .SessionTakenOver, .. })
+        assert second.recv_timeout(100)? is .None && second.status().connected
+    }
+}
+
+test "live: a session keeps messages for a client that comes back" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        for version in [mqtt.Version.V5, .V3_1_1] {
+            let topic = random_name("k/")?
+            let c = config(url, version)?
+            c.clean_start = false
+            if version is .V5 { c.session_expiry_interval = 60 }
+            let first = mqtt.Client.connect_with(c)?
+            let subscribed = try first.subscribe(topic, .ExactlyOnce)
+            first.close()
+            assert subscribed is .Ok(_)
+            let other = mqtt.Client.connect_with(config(url, version)?)?
+            defer other.close()
+            for qos in [mqtt.QoS.AtLeastOnce, .ExactlyOnce] { other.publish(topic, "${qos.value()}", at(qos))? }
+            let back = mqtt.Client.connect_with(c)?
+            let got = try drain(back, 500)
+            back.close()
+            assert got? == ["1", "2"]
+            // Leaves nothing behind.
+            c.clean_start = true
+            c.session_expiry_interval = 0
+            mqtt.Client.connect_with(c)?.close()
+        }
+    }
+}
+
+test "live: a quiet connection stays alive" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let c = config(url)?
+        c.keep_alive = 1
+        let client = mqtt.Client.connect_with(c)?
+        defer client.close()
+        assert client.recv_timeout(4_000)? is .None && client.status().connected && client.status().reconnects == 0
+    }
+}
+
+/// Sends or receives ten messages while the proxy loses the packet that `cut` names.
+priv fn survives(url: str, version: mqtt.Version, qos: mqtt.QoS, cut: str, sending: bool) -> bool needs { mqtt.Io } fails { mqtt.Error, std.os.Errno } {
+    let topic = random_name("f/")?
+    let c = config(url, version)?
+    c.client_id = random_name("$cut-")?
+    c.clean_start = false
+    if version is .V5 { c.session_expiry_interval = 60 }
+    let victim = mqtt.Client.connect_with(c)?
+    defer victim.close()
+    let other = mqtt.Client.connect_with(config(url, version)?)?
+    defer other.close()
+    let (from, to): (view mqtt.Client, view mqtt.Client) = if sending { (victim, other) } else { (other, victim) }
+    let _ = to.subscribe(topic, qos)?
+    for i in 0..10 { from.try_publish(topic, "$i", at(qos))? }
+    from.flush()?
+    let got = drain(to, 800)?
+    let lost_once = victim.status().reconnects == 1
+    let all = true
+    for i in 0..10 { if !got.contains("$i") { all = false } }
+    let once = got.len() == 10
+    all && lost_once && (once || !(qos is .ExactlyOnce))
+}
+
+test "live: every packet of a QoS 1 exchange can get lost with the connection" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_FAULTS")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        for version in [mqtt.Version.V5, .V3_1_1] {
+            for n in [1u64, 5] {
+                for cut in ["c3", "s4"] { assert survives(url, version, .AtLeastOnce, "cut-$cut-$n", true)? }
+                for cut in ["s3", "c4"] { assert survives(url, version, .AtLeastOnce, "cut-$cut-$n", false)? }
+            }
+        }
+    }
+}
+
+test "live: every packet of a QoS 2 exchange can get lost, and each message still arrives once" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_FAULTS")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        for version in [mqtt.Version.V5, .V3_1_1] {
+            for n in [1u64, 5] {
+                for cut in ["c3", "s5", "c6", "s7"] { assert survives(url, version, .ExactlyOnce, "cut-$cut-$n", true)? }
+                for cut in ["s3", "c5", "s6", "c7"] { assert survives(url, version, .ExactlyOnce, "cut-$cut-$n", false)? }
+            }
+        }
+    }
+}
+
+test "live: bulk publishing at every QoS never stalls" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        for version in [mqtt.Version.V5, .V3_1_1] {
+            for qos in [mqtt.QoS.AtMostOnce, .AtLeastOnce, .ExactlyOnce] {
+                let c = config(url, version)?
+                c.timeout_ms = 3_000
+                let client = mqtt.Client.connect_with(c)?
+                defer client.close()
+                for i in 0u64..5_000 {
+                    client.publish_via_queue("bulk", "x", at(qos))?
+                    if i % 999 == 0 { client.flush()? }
+                }
+                client.flush()?
+                assert client.status().unacknowledged == 0 && client.status().reconnects == 0
+            }
+        }
+    }
+}
+
+test "live: two tasks share a client under load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let client = mqtt.Client.connect_with(config(url)?)?
+        defer client.close()
+        let topic = random_name("l/")?
+        let _ = client.subscribe(topic, .AtLeastOnce)?
+        let got = scope {
+            let receiver = fork {
+                for _ in 0..5_000 { let _ = client.recv()? }
+                5_000u64
+            }
+            std.tasks.par_for([0u64, 1, 2, 3]) { _task => for _ in 0..1_250 { client.publish(topic, "x", at(.AtLeastOnce)) ?? () } }
+            std.tasks.Task.join(move receiver)?
+        }
+        assert got == 5_000
+    }
+}
+
+test "live: losing PUBREL with default expiry leaves the outcome unknown" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_FAULTS")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let c = config(url)?
+        c.client_id = random_name("cut-c6-1-")?
+        let sender = mqtt.Client.connect_with(c)?
+        defer sender.close()
+        let receiver = mqtt.Client.connect_with(config(url)?)?
+        defer receiver.close()
+        let topic = random_name("expiry/")?
+        let _ = receiver.subscribe(topic, .ExactlyOnce)?
+        let result = try sender.publish(topic, "order", at(.ExactlyOnce))
+        assert result is .Err(e) && e.is_outcome_unknown()
+        assert sender.status().reconnects == 1
+        sender.publish(topic, "after", at(.AtLeastOnce))?
+        // Some brokers forward on PUBREC and some wait for PUBREL. Never publish it twice.
+        let got = drain(receiver, 800)?
+        assert got == ["after"] || got == ["order", "after"]
+    }
+}
+
+test "live: delivery from a different client cannot release a blocked inbox" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let opts = config(url)?
+        opts.receive_maximum = 1
+        opts.manual_acks = true
+        let a = mqtt.Client.connect_with(opts)?
+        defer a.close()
+        let b = mqtt.Client.connect_with(mqtt.Config { client_id: random_name("other-")?, ..opts.clone() })?
+        defer b.close()
+        let p = mqtt.Client.connect_with(config(url)?)?
+        defer p.close()
+        let first = random_name("a/")?
+        let second = random_name("b/")?
+        let _ = a.subscribe(first, .AtLeastOnce)?
+        let _ = b.subscribe(second, .AtLeastOnce)?
+        p.publish(first, "first", at(.AtLeastOnce))?
+        p.publish(second, "second", at(.AtLeastOnce))?
+        p.publish(second, "third", at(.AtLeastOnce))?
+        let .Some(receipt) = a.recv_timeout(2000)? else { assert false; return }
+        let .Some(pending) = b.recv_timeout(2000)? else { assert false; return }
+        assert pending.text()? == "second"
+        assert b.recv_timeout(250)? is .None
+        b.ack(receipt)?
+        assert b.recv_timeout(500)? is .None
+        b.ack(pending)?
+        assert b.recv_timeout(2000)? is .Some(m) && m.text()? == "third"
+    }
+}
+
+test "live: lost UNSUBACK must not reactivate a subscription" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_FAULTS")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let c = config(url)?
+        c.client_id = random_name("cut-s11-1-")?
+        let client = mqtt.Client.connect_with(c)?
+        defer client.close()
+        let topic = random_name("audit/")?
+        let _ = client.subscribe(topic, .AtLeastOnce)?
+        client.unsubscribe(topic)?
+        assert client.status().reconnects == 1
+        client.publish(topic, "after", at(.AtLeastOnce))?
+        assert client.recv_timeout(800)? is .None
+    }
+}
+
+test "live: a slow MQTT 3.1.1 receiver drains a full inbox without losing messages" {
+    provide { std.sys.Host } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let c = config(url, .V3_1_1)?
+        c.receive_maximum = 5
+        let receiver = mqtt.Client.connect_with(c)?
+        defer receiver.close()
+        let sender = mqtt.Client.connect_with(config(url)?)?
+        defer sender.close()
+        let topic = random_name("slow/")?
+        let _ = receiver.subscribe(topic, .AtLeastOnce)?
+        for i in 0..50 { sender.publish_via_queue(topic, "$i", at(.AtLeastOnce))? }
+        sender.flush()?
+        for i in 0..50 { assert receiver.recv_timeout(2000)? is .Some(m) && m.text()? == "$i" }
+        assert receiver.status().reconnects == 0
+    }
+}
+
+test "live: run keeps an idle publisher connected" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        let c = config(url)?
+        c.keep_alive = 1
+        let topic = random_name("idle/")?
+        c.will = .Some(mqtt.Will { topic: topic.clone(), payload: std.bytes.of_str("offline") })
+        let monitor = mqtt.Client.connect_with(config(url)?)?
+        defer monitor.close()
+        let _ = monitor.subscribe(topic, .AtLeastOnce)?
+        let client = mqtt.Client.connect_with(c)?
+        defer client.close()
+        let result: Result<Option<mqtt.Message>, mqtt.Error> = scope {
+            let serving = fork { client.run() ?? () }
+            let will = try monitor.recv_timeout(4_000)
+            serving.cancel()
+            will
+        }
+        assert result? is .None
+        client.publish(topic, "awake", at(.AtLeastOnce))?
+        assert monitor.recv_timeout(2_000)? is .Some(m) && m.text()? == "awake"
+        assert client.status().reconnects == 0
+    }
+}

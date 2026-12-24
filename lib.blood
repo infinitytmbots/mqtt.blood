@@ -1,0 +1,25 @@
+/// An MQTT client.
+///
+/// Blood is pre-alpha, and its cryptography and TLS are unaudited, so this package isn't for
+/// production yet.
+///
+/// - [[Client]] connects, publishes and receives.
+/// - [[Config]] has the settings.
+/// - [[Fake]] stands in for a broker, to test code that uses this package.
+///
+/// The parts that understand MQTT (packets, topics and the session) do no I/O, so they can be
+/// tested without a broker.
+namespace mqtt
+
+/// Everything a client may use. Write `needs { mqtt.Io }` on functions that use one.
+///
+/// `std.sys.Host` provides all of it.
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}

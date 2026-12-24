@@ -1,0 +1,73 @@
+/// The WebSocket layer, checked against RFC 6455.
+namespace mqtt.internal
+
+priv const NONCE: str = "dGhlIHNhbXBsZSBub25jZQ=="
+
+priv fn answer_with(change: (str) -> str from { change }) -> Result<Option<u64>, mqtt.Error> {
+    let good = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+    try { .Ok(read_upgrade(change(good), NONCE)?) } catch { e => .Err(e) }
+}
+
+test "the upgrade request asks for MQTT" {
+    let r = upgrade_request("h:8083", "/mqtt?a=b", NONCE)
+    assert r.starts_with("GET /mqtt?a=b HTTP/1.1\r\nHost: h:8083\r\n") && r.ends_with("\r\n\r\n")
+    for line in ["Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Version: 13\r\n", "Sec-WebSocket-Protocol: mqtt\r\n", "Sec-WebSocket-Key: $NONCE\r\n"] { assert r.contains(line) }
+}
+
+test "RFC 6455 section 4.1: which answers open the connection" {
+    assert answer_with() { a => a.clone() } is .Ok(.Some(n)) && n == 159
+    assert answer_with() { a => a.concat("\x20\x02") } is .Ok(.Some(n)) && n == 159
+    assert answer_with() { a => a.replace("Upgrade: websocket", "upgrade:WebSocket ").replace("Connection: Upgrade", "connection: keep-alive, upgrade") } is .Ok(.Some(_))
+    assert answer_with() { a => a[0..a.len() - 1].clone() } is .Ok(.None)
+    assert answer_with() { a => a.replace("101", "403") } is .Err(.Network { .. })
+    for (part, other) in [("s3pP", "S3pP"), ("Upgrade: websocket", "X: y"), ("Connection: Upgrade", "Connection: close"), ("Protocol: mqtt", "Protocol: chat"), ("HTTP/1.1", "HTTP/1.0"), ("Upgrade: websocket", "no colon")] {
+        assert answer_with() { a => a.replace(part, other) } is .Err(_)
+    }
+    assert (try read_upgrade("HTTP/1.1 101 x\r\n".concat("a: b\r\n".repeat(4_000)), NONCE)) is .Err(.Protocol(_))
+}
+
+test "frames to the broker are masked" {
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, BINARY, "Hello", [0x37, 0xfa, 0x21, 0x3d])
+    assert out.view_of() == [0x82u8, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    for (n, header) in [(125u64, 6u64), (126, 8), (65_535, 8), (65_536, 14)] {
+        out.clear()
+        push_frame(mut out, BINARY, "x".repeat(n), [0, 0, 0, 0])
+        assert out.len() == header + n
+    }
+}
+
+/// Feeds `raw` in pieces of `step` bytes.
+priv fn unframed(raw: [u8], step: u64) -> (str, str) fails { mqtt.Error } {
+    let ws = WebSocket {}
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + step, raw.len())
+        input.push_bytes(raw[at..end])
+        ws.unframe(mut input, mut out)?
+        at = end
+    }
+    (out.to_str() ?? "?", std.bytes.to_str(ws.ping ?? []) ?? "?")
+}
+
+test "RFC 6455 section 5: frames from the broker, in any pieces" {
+    let raw: Vec<u8> = [0x02, 0x03, 'H', 'e', 'l', 0x89, 0x02, 'h', 'i', 0x80, 0x02, 'l', 'o', 0x82, 126, 0, 200]
+    for _ in 0..200 { raw.push('x') }
+    for step in 1u64..20 {
+        let (text, replies) = unframed(raw, step)?
+        assert text == "Hello".concat("x".repeat(200)) && replies == "hi"
+    }
+}
+
+test "frames that break the rules" {
+    let bad: Vec<Vec<u8>> = [
+        // Text, masked, reserved bits, an unknown opcode, a continuation of nothing, a new message inside another.
+        [0x81, 1, 'a'], [0x82, 0x81, 0, 0, 0, 0, 1], [0xc2, 0], [0x83, 0], [0x80, 0], [0x02, 0, 0x82, 0],
+        // Control frames that are split or too long, and lengths that use too many bytes.
+        [0x09, 0], [0x89, 126, 0, 126], [0x82, 126, 0, 5], [0x82, 127, 0, 0, 0, 0, 0, 0, 1, 0], [0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    for raw in bad { assert (try unframed(raw, 100)) is .Err(.Protocol(_)) }
+    assert (try unframed([0x88u8, 0], 100)) is .Err(.Network { .. })
+}

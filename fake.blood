@@ -1,0 +1,64 @@
+/// A stand-in for a broker, for testing code that uses this package.
+namespace mqtt
+
+/// A small broker inside the test. It needs no network and no other program.
+///
+/// Your code gets a real [[Client]], so acknowledgements, queues and reconnecting behave as they do
+/// in production. The fake passes messages on to matching subscriptions, but doesn't keep retained
+/// messages or sessions.
+///
+/// ```blood
+/// let fake = mqtt.Fake.new()?
+/// defer fake.close()
+/// fake.publish("home/kitchen/temperature", "31")
+/// watch_temperature(fake.client())?
+/// assert fake.published()[0].topic == "home/alarm"
+/// ```
+pub struct Fake {
+    priv client: Client,
+    priv script: internal.FakeScript,
+}
+
+/// Starts a fake broker, with a client that is connected to it.
+pub fn Fake.new() -> Fake needs { Io } fails { Error } { Fake.with_config(Config { host: "fake", reconnect_min_ms: 1 })? }
+
+/// Like [[Fake.new]], with your own settings. Where they say to connect to is ignored.
+pub fn Fake.with_config(config: Config) -> Fake needs { Io } fails { Error } {
+    let state = internal.FakeState { version: config.version, outbox: std.bytes.Bytes.new(), subscriptions: [], published: [], open: [], refusals: [], early: [], last_id: 0, connection: 0 }
+    let script = internal.FakeScript { shared: std.sync.Shared.new_mutex(state) }
+    errdefer internal.release_script(move script)
+    let client = connect_to(config, .Some(internal.share_script(script)))?
+    Fake { client, script }
+}
+
+/// The client to hand to the code under test.
+pub fn Fake.client(f: Fake) -> view Client from { f } { f.client }
+
+/// Publishes a message as another client would. It waits if nobody has subscribed to it yet.
+pub fn Fake.publish(f: Fake, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) {
+    let m = Message { topic: topic.clone(), payload: payload.to_vec(), qos: options.qos, retain: options.retain, properties: options.properties.clone() }
+    std.sync.Shared.with_mutex(f.script.shared) { mut s => if !s.pass_on(m) { s.early.push(m.clone()) } }
+    f.client.waker.wake()
+}
+
+/// Every message the client published so far, oldest first.
+pub fn Fake.published(f: Fake) -> Vec<Message> { std.sync.Shared.with_mutex(f.script.shared) { mut s => s.published.clone() } }
+
+/// What the client is subscribed to now.
+pub fn Fake.subscriptions(f: Fake) -> Vec<Subscription> { std.sync.Shared.with_mutex(f.script.shared) { mut s => s.subscriptions.clone() } }
+
+/// Refuses messages to topics that match `filter`, and subscriptions to `filter`, from now on.
+/// MQTT 3.1.1 can't refuse messages, so there it only does the second.
+pub fn Fake.refuse(f: Fake, filter: str, reason: ReasonCode) { std.sync.Shared.with_mutex(f.script.shared) { mut s => s.refusals.push((filter.clone(), reason)) } }
+
+/// Breaks the connection. The client comes back as it would in production.
+pub fn Fake.disconnect(f: Fake) {
+    std.sync.Shared.with_mutex(f.script.shared) { mut s => s.connection += 1 }
+    f.client.waker.wake()
+}
+
+pub fn Fake.close(move f: Fake) needs { Io } {
+    let Fake { client, script } = move f
+    client.close()
+    internal.release_script(move script)
+}

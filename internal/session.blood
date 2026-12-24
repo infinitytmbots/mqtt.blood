@@ -1,0 +1,845 @@
+/// The client's side of an MQTT session: which packets to send, what the answers mean, and what
+/// survives a broken connection. Does no I/O: the caller moves the bytes and tells the time.
+namespace mqtt.internal
+
+/// Messages wait in the queue, not in the output, once this many bytes are ready to be written.
+/// What is in the output when a connection breaks may be lost.
+priv const OUTPUT_LEN: u64 = 65_536
+/// Unacknowledged messages an MQTT 3.1.1 broker gets at once. It can't say how many it takes, and
+/// EMQX closes the connection over more than 100.
+priv const OLD_RECEIVE_MAXIMUM: u16 = 100
+priv const SECOND: u64 = 1_000_000_000
+
+/// A message on its way to the broker.
+priv struct Outgoing {
+    priv topic: str,
+    priv payload: Vec<u8>,
+    priv options: mqtt.PublishOptions,
+    /// Who waits for the result. 0 is nobody.
+    priv ticket: u64,
+    /// Its place among all messages.
+    priv order: u64,
+    priv queued_ns: u64,
+}
+
+/// The end of a QoS 0 publish in this connection's output stream.
+@derive(Copy)
+priv struct WriteBoundary {
+    priv end: u64,
+    priv ticket: u64,
+    priv order: u64,
+}
+
+/// A request that waits for an answer from the broker.
+priv struct Inflight {
+    priv work: Work,
+    priv ticket: u64,
+    priv order: u64,
+    /// Whether the PUBLISH went out on this connection, and so counts towards the broker's limit.
+    priv counted: bool,
+    /// Whether the broker may have seen it before.
+    priv repeated: bool = false,
+}
+
+priv enum Work {
+    /// A message without PUBACK or PUBREC.
+    Publish(Outgoing),
+    /// PUBREC arrived, but the broker has not completed the QoS 2 exchange.
+    Released,
+}
+
+priv enum Change {
+    Subscribe(Vec<mqtt.Subscription>),
+    Unsubscribe(Vec<str>),
+}
+
+/// A request that goes out before any message.
+priv struct Request {
+    priv work: Change,
+    /// A caller timing out during reconnect must not undo a change already sent.
+    priv sent: bool = false,
+    priv ticket: u64,
+}
+
+/// Each QoS has its own acknowledgement order (MQTT 4.6). Packet IDs can be reused.
+@derive(Copy, Eq)
+priv enum Incoming {
+    Held { receipt: u64, qos: mqtt.QoS },
+    Ready,
+    /// QoS 1 acknowledged while offline. Wait for the duplicate before sending PUBACK.
+    Taken,
+    /// QoS 2 after PUBREC and before PUBREL.
+    Received,
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Offline, Connecting, Online }
+
+pub struct Session {
+    pub config: mqtt.Config,
+    priv phase: Phase,
+    /// The broker's answer to the connect request, with its limits.
+    pub broker: ConnAck,
+    priv connected_before: bool,
+    priv asked_clean: bool,
+
+    priv output: std.bytes.Bytes,
+    /// Bytes added to the output, and bytes written from it, on this connection.
+    priv appended: u64,
+    priv written: u64,
+    /// QoS 0 write boundaries, including queued messages whose result belongs to flush.
+    priv leaving: std.VecDeque<WriteBoundary>,
+
+    priv queue: std.VecDeque<Outgoing>,
+    priv requests: std.VecDeque<Request>,
+    /// Sent subscription changes in wire order, including ones waiting for an answer.
+    priv pending: Map<u16, Request> = Map.new(),
+    /// Keep overlapping changes in order even if SUBACK and UNSUBACK arrive out of order.
+    priv changing: Set<str> = Set.new(),
+    priv inflight: Map<u16, Inflight>,
+    /// Ids of messages to repeat on this connection, in order.
+    priv repeat: std.VecDeque<u16>,
+    /// PUBLISH packets on this connection that count towards the broker's receive maximum.
+    priv counted: u64,
+    pub last_id: u16,
+    priv last_order: u64,
+    priv last_ticket: u64,
+    priv aliases: Map<str, u16>,
+
+    priv inbox: std.VecDeque<mqtt.Message>,
+    priv incoming: Map<u16, Incoming>,
+    priv pubacks: std.VecDeque<u16> = std.VecDeque.new(),
+    priv pubrecs: std.VecDeque<u16> = std.VecDeque.new(),
+    priv incoming_aliases: Map<u16, str>,
+    /// QoS 0 messages dropped because the inbox was full.
+    pub dropped: u64,
+
+    priv subscriptions: Vec<mqtt.Subscription>,
+    priv results: Map<u64, Result<Vec<mqtt.ReasonCode>, mqtt.Error>>,
+    /// The first failure of a request nobody waits for.
+    priv failure: Option<mqtt.Error>,
+
+    priv sent_ns: u64,
+    priv heard_ns: u64,
+    priv ping_ns: Option<u64>,
+    priv fault: mqtt.ReasonCode,
+}
+
+/// A session that never had a connection. `last_id` is where packet ids start, and should be
+/// random: a broker that kept a session may still remember ids of an earlier run.
+pub fn Session.new(config: mqtt.Config, last_id: u16) -> Session {
+    Session {
+        config: config.clone(),
+        phase: .Offline,
+        broker: ConnAck {},
+        connected_before: false,
+        asked_clean: false,
+        output: std.bytes.Bytes.new(),
+        appended: 0,
+        written: 0,
+        leaving: std.VecDeque.new(),
+        queue: std.VecDeque.new(),
+        requests: std.VecDeque.new(),
+        inflight: Map.new(),
+        repeat: std.VecDeque.new(),
+        counted: 0,
+        last_id,
+        last_order: 0,
+        last_ticket: 0,
+        aliases: Map.new(),
+        inbox: std.VecDeque.new(),
+        incoming: Map.new(),
+        incoming_aliases: Map.new(),
+        dropped: 0,
+        subscriptions: [],
+        results: Map.new(),
+        failure: .None,
+        sent_ns: 0,
+        heard_ns: 0,
+        ping_ns: .None,
+        fault: .Success,
+    }
+}
+
+pub fn Session.is_connected(s: Session) -> bool { s.phase is .Online }
+
+pub fn Session.is_offline(s: Session) -> bool { s.phase is .Offline }
+
+/// Messages that wait to be sent or acknowledged.
+pub fn Session.unacknowledged(s: Session) -> u64 { s.queue.len() + s.inflight.len() + s.leaving.len() }
+
+/// What to tell the broker when the connection ends because of a failure.
+pub fn Session.goodbye(s: Session) -> mqtt.ReasonCode { s.fault }
+
+/// The packet that ends the connection after a failure of the broker's. Empty if there was none,
+/// or if MQTT 3.1.1 has no way to say so.
+pub fn Session.farewell(s: Session) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if s.phase is .Online && s.fault.is_error() && s.config.version is .V5 { write(mut out, .Disconnect(Disconnect { reason: s.fault }), .V5) }
+    out
+}
+
+/// Says goodbye. The broker forgets the will.
+pub fn Session.disconnect(mut s: Session) { s.send(.Disconnect(Disconnect {})) }
+
+// ---- Output ----
+
+/// Hands over the bytes that are ready to be written. Report them with [[Session.wrote]].
+pub fn Session.take_output(mut s: Session) -> std.bytes.Bytes { std.mem.replace(mut s.output, std.bytes.Bytes.new()) }
+
+pub fn Session.has_output(s: Session) -> bool { !s.output.is_empty() }
+
+/// Notes that the network took `n` bytes.
+pub fn Session.wrote(mut s: Session, n: u64, now: u64) {
+    if n == 0 { return }
+    s.written += n
+    s.sent_ns = now
+    while s.leaving.front() is .Some(first) && first.end <= s.written {
+        let .Some(m) = s.leaving.pop_front() else { break }
+        s.settle(m.ticket, .Ok([]))
+    }
+}
+
+priv fn Session.send(mut s: Session, p: Packet) {
+    let before = s.output.len()
+    write(mut s.output, p, s.config.version)
+    s.appended += s.output.len() - before
+}
+
+priv fn Session.send_ack(mut s: Session, kind: AckKind, id: u16, reason: mqtt.ReasonCode = .Success) {
+    let before = s.output.len()
+    write_ack(mut s.output, kind, id, reason, s.config.version)
+    s.appended += s.output.len() - before
+}
+
+// ---- Results ----
+
+priv fn Session.settle(mut s: Session, ticket: u64, move result: Result<Vec<mqtt.ReasonCode>, mqtt.Error>) {
+    if ticket != 0 {
+        s.results.insert(ticket, move result)
+        return
+    }
+    if s.failure is .None {
+        match move result {
+            .Ok(_) => (),
+            .Err(e) => s.failure = .Some(e),
+        }
+    }
+}
+
+priv fn Session.new_ticket(mut s: Session) -> u64 {
+    s.last_ticket += 1
+    s.last_ticket
+}
+
+pub fn Session.has_result(s: Session, ticket: u64) -> bool { s.results.contains(ticket) }
+
+/// The result for `ticket`, once: the broker's reason codes, or what went wrong.
+pub fn Session.take_result(mut s: Session, ticket: u64) -> Option<Result<Vec<mqtt.ReasonCode>, mqtt.Error>> { s.results.remove(ticket) }
+
+/// The first failure of a request nobody waited for, once.
+pub fn Session.take_failure(mut s: Session) -> Option<mqtt.Error> { std.mem.replace(mut s.failure, .None) }
+
+/// Stops waiting for `ticket`. Returns whether the request was sent. Then it runs its course.
+pub fn Session.abandon(mut s: Session, ticket: u64) -> bool {
+    let _ = s.results.remove(ticket)
+    let sent = true
+    let queue = std.mem.replace(mut s.queue, std.VecDeque.new())
+    while queue.pop_front() is .Some(m) { if m.ticket == ticket { sent = false } else { s.queue.push_back(m) } }
+    let requests = std.mem.replace(mut s.requests, std.VecDeque.new())
+    while requests.pop_front() is .Some(r) {
+        if r.ticket == ticket {
+            if !r.sent { sent = false; continue }
+            r.ticket = 0
+        }
+        s.requests.push_back(r)
+    }
+    let leaving = std.mem.replace(mut s.leaving, std.VecDeque.new())
+    while leaving.pop_front() is .Some(m) {
+        s.leaving.push_back(if m.ticket == ticket { WriteBoundary { ticket: 0, ..m } } else { m })
+    }
+    s.pending.for_each_mut() { _id, mut r => if r.ticket == ticket { r.ticket = 0 } }
+    s.inflight.for_each_mut() { _id, mut i => if i.ticket == ticket { i.ticket = 0 } }
+    sent
+}
+
+/// The place of the latest message. With [[Session.is_flushed]], tells when all until now are done.
+pub fn Session.latest(s: Session) -> u64 { s.last_order }
+
+/// Whether every message up to `order` was written and, for QoS 1 and 2, acknowledged.
+pub fn Session.is_flushed(s: Session, order: u64) -> bool {
+    if s.queue.front() is .Some(m) && m.order <= order { return false }
+    if s.leaving.front() is .Some(m) && m.order <= order { return false }
+    for i in s.inflight.values_view() { if i.order <= order { return false } }
+    true
+}
+
+// ---- Publishing ----
+
+/// Takes a message, and returns a ticket for its result, or 0 if nobody is going to ask
+/// (`watched` is false).
+pub fn Session.publish(mut s: Session, topic: str, payload: [u8], options: mqtt.PublishOptions, watched: bool, now: u64) -> u64 fails { mqtt.Error } {
+    check_topic(topic)?
+    check_properties(options.properties, s.config.version)?
+    s.check_limits(topic, payload, options)?
+    if !s.has_room() { fail .QueueFull }
+    let ticket = if watched { s.new_ticket() } else { 0 }
+    s.last_order += 1
+    let straight = options.qos is .AtMostOnce && s.phase is .Online && s.queue.is_empty() && s.output.len() < OUTPUT_LEN
+    if straight {
+        s.write_message(topic, payload, options, 0, false)
+        s.leaving.push_back(WriteBoundary { end: s.appended, ticket, order: s.last_order })
+        return ticket
+    }
+    s.queue.push_back(Outgoing { topic: topic.clone(), payload: payload.to_vec(), options: options.clone(), ticket, order: s.last_order, queued_ns: now })
+    ticket
+}
+
+/// Whether another message fits into the queue.
+pub fn Session.has_room(s: Session) -> bool { s.unacknowledged() < s.config.send_queue }
+
+/// Whether senders that wait for space should go on. Once there is room for a good number of
+/// messages: woken for each one, they would spend their time falling asleep.
+pub fn Session.has_space(s: Session) -> bool { s.unacknowledged() <= s.config.send_queue * 3 / 4 }
+
+/// Fails if the broker said it can't take such a message.
+priv fn Session.check_limits(s: Session, topic: str, payload: [u8], options: mqtt.PublishOptions) fails { mqtt.Error } {
+    if options.qos > s.broker.maximum_qos { fail refused(.QosNotSupported) }
+    if options.retain && !s.broker.retain_available { fail refused(.RetainNotSupported) }
+    s.check_size(publish_len(topic, payload, options, s.config.version))?
+}
+
+priv fn Session.packet_limit(s: Session) -> u64 {
+    if s.broker.maximum_packet_size is .Some(n) { std.num.min(n.to_u64(), MAX_PACKET_SIZE) } else { MAX_PACKET_SIZE }
+}
+
+priv fn Session.check_size(s: Session, size: u64) fails { mqtt.Error } {
+    let max = s.packet_limit()
+    if size > max { fail .PacketTooLarge { size, max } }
+}
+
+priv fn refused(reason: mqtt.ReasonCode) -> mqtt.Error { .Refused { reason, message: "" } }
+
+priv fn Session.write_message(mut s: Session, topic: str, payload: [u8], options: mqtt.PublishOptions, id: u16, duplicate: bool) {
+    let d = Delivery { id, duplicate }
+    if s.config.auto_topic_alias && s.broker.topic_alias_maximum > 0 {
+        if s.aliases.get_view_str(topic) is .Some(known) {
+            d.topic_alias = known.to_owned()
+            d.alias_only = true
+        } else if s.aliases.len() < s.broker.topic_alias_maximum.to_u64() {
+            d.topic_alias = (s.aliases.len() + 1).to_u16()
+        }
+        // The original packet fits. An alias can make even a repeated short topic larger.
+        if d.topic_alias != 0 {
+            if publish_len(topic, payload, options, s.config.version, d) > s.packet_limit() {
+                d.topic_alias = 0
+                d.alias_only = false
+            } else if !d.alias_only {
+                s.aliases.insert(topic.clone(), d.topic_alias)
+            }
+        }
+    }
+    let before = s.output.len()
+    write_publish(mut s.output, topic, payload, options, d, s.config.version)
+    s.appended += s.output.len() - before
+}
+
+/// Moves what may be sent now into the output.
+pub fn Session.pump(mut s: Session, now: u64) {
+    if !(s.phase is .Online) { return }
+    while s.output.len() < OUTPUT_LEN && s.pending.len() < 65_535 - s.config.send_queue && s.requests.front() is .Some(next) {
+        if next.work.overlaps(s.changing) { break }
+        let .Some(r) = s.requests.pop_front() else { break }
+        s.send_request(move r)
+    }
+    let most = s.broker.receive_maximum.to_u64()
+    while s.output.len() < OUTPUT_LEN && s.repeat.front() is .Some(next) {
+        let id = next.to_owned()
+        if s.counted >= most && s.inflight.get_view(id) is .Some(i) && i.work is .Publish(_) { break }
+        let _ = s.repeat.pop_front()
+        s.send_again(id)
+    }
+    if !s.repeat.is_empty() { return }
+    while s.output.len() < OUTPUT_LEN && s.queue.front() is .Some(first) {
+        if !(first.options.qos is .AtMostOnce) && s.counted >= most { break }
+        let .Some(m) = s.queue.pop_front() else { break }
+        s.send_first(m, now)
+    }
+}
+
+priv fn Change.overlaps(work: Change, filters: Set<str>) -> bool {
+    match work {
+        .Subscribe(wanted) => for one in wanted { if filters.contains(one.filter) { return true } },
+        .Unsubscribe(removed) => for filter in removed { if filters.contains(filter) { return true } },
+    }
+    false
+}
+
+priv fn Change.mark(work: Change, mut filters: Set<str>) {
+    match work {
+        .Subscribe(wanted) => for one in wanted { let _ = filters.insert(one.filter.clone()) },
+        .Unsubscribe(removed) => for filter in removed { let _ = filters.insert(filter.clone()) },
+    }
+}
+
+priv fn Session.send_request(mut s: Session, move r: Request) {
+    // A reconnect can change the available features or packet size.
+    if (try s.check_change(r.work)) is .Err(e) {
+        s.settle(r.ticket, .Err(e.clone()))
+        return
+    }
+    let id = s.next_id()
+    match r.work {
+        .Subscribe(subscriptions) => s.send(.Subscribe(Subscribe { id, subscriptions: subscriptions.clone() })),
+        .Unsubscribe(filters) => s.send(.Unsubscribe(Unsubscribe { id, filters: filters.clone() })),
+    }
+    r.sent = true
+    r.work.mark(mut s.changing)
+    s.pending.insert(id, move r)
+}
+
+priv fn Session.send_again(mut s: Session, id: u16) {
+    let .Some(i) = s.inflight.remove(id) else { return }
+    match i.work {
+        .Publish(m) => {
+            if (try s.check_limits(m.topic, m.payload, m.options)) is .Err(e) {
+                s.settle(i.ticket, .Err(s.lost("cannot repeat a publish after reconnecting: $e")))
+                return
+            }
+            s.write_message(m.topic, m.payload, m.options, id, true)
+            s.counted += 1
+            i.counted = true
+            i.repeated = true
+        },
+        _ => s.send_ack(.PubRel, id),
+    }
+    s.inflight.insert(id, i)
+}
+
+priv fn Session.send_first(mut s: Session, move m: Outgoing, now: u64) {
+    let options = m.options.clone()
+    if options.properties.message_expiry_interval is .Some(limit) {
+        let waited = std.u64.saturating_sub(now, m.queued_ns) / SECOND
+        if waited >= limit.to_u64() {
+            s.settle(m.ticket, .Err(.Timeout { doing: "waiting to send a message before it expired", sent: false }))
+            return
+        }
+        options.properties.message_expiry_interval = .Some(limit - waited.to_u32())
+    }
+    // The broker may have changed since the message was taken.
+    let allowed = try s.check_limits(m.topic, m.payload, options)
+    if allowed is .Err(e) {
+        s.settle(m.ticket, .Err(e.clone()))
+        return
+    }
+    if options.qos is .AtMostOnce {
+        s.write_message(m.topic, m.payload, options, 0, false)
+        s.leaving.push_back(WriteBoundary { end: s.appended, ticket: m.ticket, order: m.order })
+        return
+    }
+    let id = s.next_id()
+    s.write_message(m.topic, m.payload, options, id, false)
+    s.counted += 1
+    s.inflight.insert(id, Inflight { ticket: m.ticket, order: m.order, counted: true, work: .Publish(m) })
+}
+
+/// The request pump reserves enough packet IDs for the entire publish queue.
+priv fn Session.next_id(mut s: Session) -> u16 {
+    loop {
+        s.last_id = if s.last_id == 65_535 { 1 } else { s.last_id + 1 }
+        if !s.inflight.contains(s.last_id) && !s.pending.contains(s.last_id) { break }
+    }
+    s.last_id
+}
+
+// ---- Subscribing ----
+
+/// Asks for `wanted`, in one request. The result has one reason code for each.
+pub fn Session.subscribe(mut s: Session, wanted: Vec<mqtt.Subscription>) -> u64 fails { mqtt.Error } {
+    if wanted.is_empty() { fail .Argument("there is nothing to subscribe to") }
+    for one in wanted {
+        check_filter(one.filter)?
+        let shared = is_shared(one.filter)
+        let o = one.options
+        if s.config.version is .V3_1_1 && o != (mqtt.SubscribeOptions {}) { fail .Argument("subscribe options need MQTT 5") }
+        if o.no_local && shared { fail .Argument("no_local can't be used with a shared subscription") }
+        if o.subscription_identifier is .Some(n) {
+            if n == 0 || n.to_u64() > 268_435_455 { fail .Argument("a subscription identifier must be between 1 and 268435455") }
+        }
+        if o.subscription_identifier != wanted[0].options.subscription_identifier { fail .Argument("subscriptions with different identifiers need separate calls") }
+    }
+    s.request(.Subscribe(wanted.clone()))?
+}
+
+pub fn Session.unsubscribe(mut s: Session, filters: Vec<str>) -> u64 fails { mqtt.Error } {
+    if filters.is_empty() { fail .Argument("there is nothing to unsubscribe from") }
+    for filter in filters { check_filter(filter)? }
+    s.request(.Unsubscribe(filters.clone()))?
+}
+
+priv fn Session.request(mut s: Session, move work: Change) -> u64 fails { mqtt.Error } {
+    s.check_change(work)?
+    if s.requests.len() + s.pending.len() >= 65_535 - s.config.send_queue { fail .QueueFull }
+    let ticket = s.new_ticket()
+    s.requests.push_back(Request { work, ticket })
+    ticket
+}
+
+priv fn Session.check_change(s: Session, work: Change) fails { mqtt.Error } {
+    let bytes: u64 = 0
+    let identifier: Option<u32> = .None
+    match work {
+        .Subscribe(wanted) => for one in wanted {
+            identifier = one.options.subscription_identifier
+            if identifier.is_some() && !s.broker.identifiers_available { fail refused(.SubscriptionIdentifiersNotSupported) }
+            if is_shared(one.filter) && !s.broker.shared_available { fail refused(.SharedSubscriptionsNotSupported) }
+            if has_wildcard(one.filter) && !s.broker.wildcard_available { fail refused(.WildcardSubscriptionsNotSupported) }
+            bytes += 3 + one.filter.len()
+        },
+        .Unsubscribe(filters) => for filter in filters { bytes += 2 + filter.len() },
+    }
+    s.check_size(request_len(bytes, identifier, s.config.version))?
+}
+
+// ---- Connecting ----
+
+/// Starts the protocol on a new connection.
+pub fn Session.connect(mut s: Session, now: u64) {
+    s.output = std.bytes.Bytes.new()
+    s.appended = 0
+    s.written = 0
+    s.counted = 0
+    s.aliases.clear()
+    s.incoming_aliases.clear()
+    s.ping_ns = .None
+    s.sent_ns = now
+    s.heard_ns = now
+    s.fault = .Success
+    s.phase = .Connecting
+    let c = s.config
+    // With MQTT 5 a later connection picks up the session of the one before it.
+    s.asked_clean = if s.connected_before && c.version is .V5 { false } else { c.clean_start }
+    s.send(.Connect(Connect {
+        client_id: s.config.client_id.clone(),
+        clean_start: s.asked_clean,
+        keep_alive: s.config.keep_alive,
+        username: s.config.username.clone(),
+        password: s.config.password.clone(),
+        will: s.config.will.clone(),
+        session_expiry_interval: s.config.session_expiry_interval,
+        receive_maximum: s.config.receive_maximum,
+        maximum_packet_size: .Some(s.config.max_packet_size),
+        topic_alias_maximum: s.config.topic_alias_maximum,
+        user_properties: s.config.user_properties.clone(),
+    }))
+}
+
+/// Notes that the connection is gone. What was not acknowledged is kept for the next one.
+pub fn Session.connection_lost(mut s: Session, reason: str) {
+    s.phase = .Offline
+    s.output = std.bytes.Bytes.new()
+    s.repeat.clear()
+    while s.leaving.pop_front() is .Some(m) { s.settle(m.ticket, .Err(s.lost(reason))) }
+    // An earlier change must never overtake a newer one, including changes queued offline.
+    s.changing.clear()
+    let sent = std.mem.replace(mut s.pending, Map.new()).into_entries()
+    sent.reverse()
+    for (_, r) in move sent { s.requests.push_front(r) }
+}
+
+priv fn Session.lost(s: Session, reason: str) -> mqtt.Error { .Network { address: address(s.config), reason: reason.clone(), sent: true } }
+
+priv fn Session.on_connack(mut s: Session, move a: ConnAck) fails { mqtt.Error } {
+    if !(a.reason is .Success) { fail .ConnectionRefused { reason: a.reason, message: a.message } }
+    if a.session_present && s.asked_clean { fail .Protocol("it kept a session it was asked to forget") }
+    // Even the smallest error acknowledgement (PUBREL or PUBCOMP) needs five bytes.
+    if a.maximum_packet_size is .Some(max) && max < 5 { fail .PacketTooLarge { size: 5, max: max.to_u64() } }
+    if a.assigned_client_id is .Some(id) { s.config.client_id = id.clone() }
+    let kept = a.session_present
+    if s.config.version is .V3_1_1 { a.receive_maximum = OLD_RECEIVE_MAXIMUM }
+    s.broker = a
+    s.phase = .Online
+    let open = std.mem.replace(mut s.inflight, Map.new()).into_entries()
+    open.sort_by() { x, y => x.1.order.cmp(y.1.order) }
+    if kept {
+        for (id, i) in move open {
+            i.counted = false
+            s.repeat.push_back(id)
+            s.inflight.insert(id, i)
+        }
+    } else {
+        s.start_over(move open)
+    }
+    s.connected_before = true
+}
+
+/// The broker knows nothing of the session any more.
+priv fn Session.start_over(mut s: Session, move open: Vec<(u16, Inflight)>) {
+    s.pubacks.clear()
+    s.pubrecs.clear()
+    s.incoming.clear()
+    // Backwards, so that the oldest message ends up in front.
+    open.reverse()
+    for (_, i) in move open {
+        match i.work {
+            .Publish(m) if m.options.qos is .AtLeastOnce => s.queue.push_front(Outgoing { ticket: i.ticket, ..m.clone() }),
+            // Even after PUBREC the broker may wait for PUBREL before forwarding the message.
+            // With no session we can neither complete that exchange nor safely start another.
+            _ => s.settle(i.ticket, .Err(s.lost("the broker lost the session before completing a QoS 2 message"))),
+        }
+    }
+    s.restore_subscriptions()
+}
+
+/// Pending changes already say what to do with each affected filter. Transfer the remaining
+/// grants to the queue once. Only SUBACK puts them back in the list of active subscriptions.
+priv fn Session.restore_subscriptions(mut s: Session) {
+    if s.subscriptions.is_empty() { return }
+    let changing: Set<str> = Set.new()
+    for i in 0..s.requests.len() {
+        let .Some(r) = s.requests.get(i) else { continue }
+        r.work.mark(mut changing)
+    }
+    let active = std.mem.take(mut s.subscriptions)
+    for one in move active {
+        if !changing.contains(one.filter) { s.requests.push_back(Request { work: .Subscribe([one]), ticket: 0 }) }
+    }
+}
+
+// ---- Input ----
+
+/// Takes in one whole packet. After a failure the connection must be closed.
+pub fn Session.receive(mut s: Session, bytes: [u8], now: u64) fails { mqtt.Error } {
+    s.heard_ns = now
+    s.fault = .ProtocolError
+    let p = decode(bytes, s.config.version)?
+    if s.phase is .Connecting {
+        match move p {
+            .ConnAck(a) => s.on_connack(move a)?,
+            _ => fail .Protocol("it didn't answer the connect request first"),
+        }
+        s.fault = .Success
+        return
+    }
+    match move p {
+        .Publish(m) => s.on_publish(move m)?,
+        .Ack(a) => match a.kind {
+            .PubAck => s.on_puback(a)?,
+            .PubRec => s.on_pubrec(a)?,
+            .PubRel => s.on_pubrel(a.id),
+            .PubComp => s.on_pubcomp(a),
+        },
+        .SubAck(a) => s.on_suback(a)?,
+        .UnsubAck(a) => s.on_unsuback(a)?,
+        .PingResp => s.ping_ns = .None,
+        .Disconnect(d) => {
+            if s.config.version is .V3_1_1 { fail .Protocol("only MQTT 5 brokers say goodbye") }
+            fail .Disconnected { reason: d.reason, message: d.message }
+        },
+        _ => fail .Protocol("it sent a packet that only clients or new connections may send"),
+    }
+    s.fault = .Success
+}
+
+priv fn Session.on_publish(mut s: Session, move p: Publish) fails { mqtt.Error } {
+    let m = p.message
+    if p.topic_alias != 0 {
+        if p.topic_alias > s.config.topic_alias_maximum {
+            s.fault = .TopicAliasInvalid
+            fail .Protocol("a topic alias is over the limit")
+        }
+        if m.topic.is_empty() {
+            m.topic = s.incoming_aliases.get_cloned(p.topic_alias) ?? fail .Protocol("a topic alias has no topic")
+        } else {
+            s.incoming_aliases.insert(p.topic_alias, m.topic.clone())
+        }
+    }
+    let most = s.config.receive_maximum.to_u64()
+    if m.qos is .AtMostOnce {
+        if s.inbox.len() >= most { s.dropped += 1 } else { s.inbox.push_back(m) }
+        return
+    }
+    if s.incoming.get_cloned(p.id) is .Some(known) {
+        match known {
+            .Taken if m.qos is .AtLeastOnce && m.duplicate => {
+                let _ = s.incoming.remove(p.id)
+                s.send_ack(.PubAck, p.id)
+                return
+            },
+            .Received if m.qos is .ExactlyOnce => {
+                s.send_ack(.PubRec, p.id)
+                return
+            },
+            .Held { qos, .. } if qos == m.qos && (m.duplicate || qos is .ExactlyOnce) => return,
+            .Ready if m.duplicate => return,
+            _ => fail .Protocol("a packet identifier is still in use"),
+        }
+    }
+    if s.config.version is .V5 && s.incoming.len() >= most {
+        s.fault = .ReceiveMaximumExceeded
+        fail .Protocol("it sent more than $most messages without waiting for an answer")
+    }
+    // The inbox can still have messages from an earlier session. The link normally pauses
+    // before this point, including on MQTT 3.1.1 which has no negotiated receive maximum.
+    if s.is_full() { fail .QueueFull }
+    m.delivery = (std.sync.next_unique_id() << 16) | p.id.to_u64()
+    s.incoming.insert(p.id, .Held { receipt: m.delivery, qos: m.qos })
+    if m.qos is .AtLeastOnce { s.pubacks.push_back(p.id) } else { s.pubrecs.push_back(p.id) }
+    s.inbox.push_back(m)
+}
+
+/// The next message, acknowledged unless that is left to the caller.
+pub fn Session.take_message(mut s: Session) -> Option<mqtt.Message> {
+    let .Some(m) = s.inbox.pop_front() else { return .None }
+    if !s.config.manual_acks { s.acknowledge(m) }
+    .Some(m)
+}
+
+pub fn Session.has_message(s: Session) -> bool { !s.inbox.is_empty() }
+
+/// Whether the next reliable delivery must wait for a receiver.
+pub fn Session.is_full(s: Session) -> bool { s.inbox.len() >= s.config.receive_maximum.to_u64() }
+
+/// Tells the broker that `m` arrived. Does nothing if it knows already, or lost the session.
+pub fn Session.acknowledge(mut s: Session, m: mqtt.Message) {
+    if m.delivery == 0 { return }
+    let id = (m.delivery & 0xffff).to_u16()
+    let .Some(.Held { receipt, qos }) = s.incoming.get_cloned(id) else { return }
+    if receipt != m.delivery { return }
+    s.incoming.insert(id, .Ready)
+    let one = qos is .AtLeastOnce
+    loop {
+        let next = if one { s.pubacks.front() } else { s.pubrecs.front() }
+        let .Some(head) = next else { break }
+        let ready = head.to_owned()
+        if !(s.incoming.get_cloned(ready) is .Some(.Ready)) { break }
+        if one {
+            let _ = s.pubacks.pop_front()
+            if s.phase is .Online {
+                let _ = s.incoming.remove(ready)
+                s.send_ack(.PubAck, ready)
+            } else {
+                s.incoming.insert(ready, .Taken)
+            }
+        } else {
+            let _ = s.pubrecs.pop_front()
+            s.incoming.insert(ready, .Received)
+            if s.phase is .Online { s.send_ack(.PubRec, ready) }
+        }
+    }
+}
+
+priv fn Session.on_pubrel(mut s: Session, id: u16) {
+    let known = s.incoming.get_cloned(id) is .Some(.Received)
+    if known { let _ = s.incoming.remove(id) }
+    s.send_ack(.PubComp, id, if known { .Success } else { .PacketIdentifierNotFound })
+}
+
+/// Ends the exchange `id`.
+priv fn Session.finish(mut s: Session, id: u16, reason: mqtt.ReasonCode, message: str) {
+    let .Some(i) = s.inflight.remove(id) else { return }
+    if i.counted { s.counted -= 1 }
+    s.settle(i.ticket, if reason.is_error() { .Err(.Refused { reason, message: message.clone() }) } else { .Ok([reason]) })
+}
+
+/// The QoS of the message `id` that waits for its first answer.
+priv fn Session.waiting(s: Session, id: u16) -> Option<mqtt.QoS> {
+    if s.inflight.get_view(id) is .Some(i) && i.work is .Publish(m) { .Some(m.options.qos) } else { .None }
+}
+
+priv fn Session.is_repeated(s: Session, id: u16) -> bool { if s.inflight.get_view(id) is .Some(i) { i.repeated } else { false } }
+
+priv fn Session.on_puback(mut s: Session, a: Ack) fails { mqtt.Error } {
+    match s.waiting(a.id) {
+        .Some(.AtLeastOnce) => s.finish(a.id, a.reason, a.message),
+        .Some(_) => fail .Protocol("it answered a QoS 2 message as if it were QoS 1"),
+        // Left over from before the message was given up.
+        .None => (),
+    }
+}
+
+priv fn Session.on_pubrec(mut s: Session, a: Ack) fails { mqtt.Error } {
+    match s.waiting(a.id) {
+        // EMQX says `PacketIdentifierInUse` to a repeated message that it has already.
+        .Some(.ExactlyOnce) if a.reason.is_error() && !(a.reason is .PacketIdentifierInUse && s.is_repeated(a.id)) => s.finish(a.id, a.reason, a.message),
+        .Some(.ExactlyOnce) => {
+            s.inflight.modify(a.id) { mut i => i.work = .Released }
+            s.send_ack(.PubRel, a.id)
+        },
+        .Some(_) => fail .Protocol("it answered a QoS 1 message as if it were QoS 2"),
+        .None => {
+            let released = s.inflight.get_view(a.id) is .Some(i) && i.work is .Released
+            if released || !a.reason.is_error() { s.send_ack(.PubRel, a.id, if released { .Success } else { .PacketIdentifierNotFound }) }
+        },
+    }
+}
+
+priv fn Session.on_pubcomp(mut s: Session, a: Ack) {
+    let released = s.inflight.get_view(a.id) is .Some(i) && i.work is .Released
+    // Every reason means that the broker is done with it.
+    if released { s.finish(a.id, .Success, "") }
+}
+
+priv fn Session.on_suback(mut s: Session, a: SubAck) fails { mqtt.Error } {
+    let .Some(i) = s.pending.get_view(a.id) else {
+        if s.inflight.contains(a.id) { fail .Protocol("it answered a publish as a subscription change") }
+        return
+    }
+    let .Subscribe(asked) = i.work else { fail .Protocol("it answered a request that wasn't made") }
+    if asked.len() != a.reasons.len() { fail .Protocol("it answered ${a.reasons.len()} of ${asked.len()} subscriptions") }
+    let wanted = asked.clone()
+    let ticket = i.ticket
+    let _ = s.pending.shift_remove(a.id)
+    for n in 0..wanted.len() {
+        let _ = s.changing.remove(wanted[n].filter)
+        if !a.reasons[n].is_error() {
+            s.forget(wanted[n].filter)
+            s.subscriptions.push(wanted[n].clone())
+        } else if ticket == 0 {
+            s.settle(0, .Err(.Refused { reason: a.reasons[n], message: a.message.clone() }))
+        }
+    }
+    if ticket != 0 { s.settle(ticket, .Ok(a.reasons.clone())) }
+}
+
+priv fn Session.on_unsuback(mut s: Session, a: SubAck) fails { mqtt.Error } {
+    let .Some(i) = s.pending.get_view(a.id) else {
+        if s.inflight.contains(a.id) { fail .Protocol("it answered a publish as a subscription change") }
+        return
+    }
+    let .Unsubscribe(asked) = i.work else { fail .Protocol("it answered a request that wasn't made") }
+    if s.config.version is .V5 && asked.len() != a.reasons.len() { fail .Protocol("it answered ${a.reasons.len()} of ${asked.len()} requests to unsubscribe") }
+    let filters = asked.clone()
+    let ticket = i.ticket
+    let _ = s.pending.shift_remove(a.id)
+    for n in 0..filters.len() {
+        let _ = s.changing.remove(filters[n])
+        if n >= a.reasons.len() || !a.reasons[n].is_error() { s.forget(filters[n]) }
+    }
+    s.settle(ticket, .Ok(a.reasons.clone()))
+}
+
+priv fn Session.forget(mut s: Session, filter: str) { s.subscriptions.retain() { one => one.filter != filter } }
+
+// ---- Keep-alive ----
+
+priv fn Session.keep_alive_ns(s: Session) -> u64 { (s.broker.server_keep_alive ?? s.config.keep_alive).to_u64() * SECOND }
+
+/// When [[Session.check_time]] has something to do.
+pub fn Session.next_timer(s: Session) -> Option<u64> {
+    let every = s.keep_alive_ns()
+    if !(s.phase is .Online) || every == 0 { return .None }
+    .Some(if s.ping_ns is .Some(at) { std.num.max(at, s.heard_ns) + every / 2 } else { s.sent_ns + every })
+}
+
+/// Pings the broker if nothing was sent for a while, and fails if it stopped answering.
+pub fn Session.check_time(mut s: Session, now: u64) fails { mqtt.Error } {
+    let .Some(due) = s.next_timer() else { return }
+    if now < due { return }
+    if s.ping_ns is .Some(_) {
+        s.fault = .KeepAliveTimeout
+        fail .Network { address: address(s.config), reason: "the broker stopped answering", sent: true }
+    }
+    s.ping_ns = .Some(now)
+    s.send(.PingReq)
+}

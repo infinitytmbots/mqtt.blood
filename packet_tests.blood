@@ -1,0 +1,250 @@
+/// The packet format, checked against the rules of the MQTT 5.0 and 3.1.1 specifications.
+/// Names such as MQTT-3.3.2-2 are the specification's numbers for its rules.
+namespace mqtt.internal
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits: [u8] = text
+    let high: Option<u8> = .None
+    for d in digits {
+        let .Some(n) = std.enc.hex_nibble(d) else { continue }
+        if high is .Some(h) {
+            out.push(h * 16 + n)
+            high = .None
+        } else {
+            high = .Some(n)
+        }
+    }
+    out
+}
+
+priv fn encoded(p: Packet, version: mqtt.Version = .V5) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write(mut out, p, version)
+    out.into_vec()
+}
+
+priv fn rejects(text: str, version: mqtt.Version = .V5) -> bool { (try decode(hex(text), version)) is .Err(.Protocol(_)) }
+
+/// Encodes, compares with `text`, and decodes again.
+priv fn both_ways(p: Packet, text: str, version: mqtt.Version = .V5) -> bool needs { std.test.Asserts } {
+    std.test.assert_eq("bytes", encoded(p, version), hex(text))
+    (try decode(hex(text), version)) is .Ok(back) && back == p
+}
+
+test "MQTT-1.5.5-1: lengths use one to four bytes, and the fewest that do" {
+    for (length, bytes) in [(0u64, "00"), (127, "7f"), (128, "8001"), (16_383, "ff7f"), (16_384, "808001"), (2_097_151, "ffff7f"), (2_097_152, "80808001"), (268_435_455, "ffffff7f")] {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, length)
+        assert out.view_of() == hex(bytes).view_of()
+        let header = hex("30")
+        header.push_bytes(hex(bytes))
+        let .Some(frame) = next_frame(header, MAX_PACKET_SIZE)? else { assert false; return }
+        assert frame.header_len == header.len() && frame.length == header.len() + length
+    }
+    assert (try next_frame(hex("30 80 00"), MAX_PACKET_SIZE)) is .Err(.Protocol(_))
+    assert (try next_frame(hex("30 ff ff ff ff"), MAX_PACKET_SIZE)) is .Err(.Protocol(_))
+    assert (try next_frame(hex("30 ff ff ff ff 7f"), MAX_PACKET_SIZE)) is .Err(.Protocol(_))
+}
+
+test "a packet is only announced once its length is known, and refused if it is too large" {
+    for part in ["", "30", "30 80", "30 80 80"] { assert next_frame(hex(part), 1_000)? is .None }
+    let .Some(frame) = next_frame(hex("30 05 00"), 1_000)? else { assert false; return }
+    assert frame.length == 7
+    // The specification counts the fixed header too.
+    assert (try next_frame(hex("30 05"), 7)) is .Ok(.Some(_))
+    assert (try next_frame(hex("30 05"), 6)) is .Err(.Protocol(_))
+}
+
+test "a connect request, both ways" {
+    let plain = Connect { client_id: "ab", clean_start: true, keep_alive: 60 }
+    assert both_ways(.Connect(plain.clone()), "10 0f 0004 4d515454 05 02 003c 00 0002 6162")
+    assert both_ways(.Connect(plain), "10 0e 0004 4d515454 04 02 003c 0002 6162", .V3_1_1)
+    let full = Connect {
+        client_id: "ab",
+        clean_start: false,
+        keep_alive: 10,
+        username: .Some("u"),
+        password: .Some(hex("70 00")),
+        will: .Some(mqtt.Will {
+            topic: "w",
+            payload: hex("ff"),
+            qos: .AtLeastOnce,
+            retain: true,
+            delay_interval: 5,
+            properties: mqtt.Properties { payload_format_indicator: true, content_type: .Some("t") },
+        }),
+        session_expiry_interval: 30,
+        receive_maximum: 20,
+        maximum_packet_size: .Some(4096),
+        topic_alias_maximum: 3,
+        user_properties: [mqtt.UserProperty { name: "k", value: "v" }],
+    }
+    assert both_ways(.Connect(full.clone()), "10 3f 0004 4d515454 05 ec 000a 17 110000001e 210014 2700001000 220003 2600016b000176 0002 6162 0b 1800000005 0101 03000174 0001 77 0001 ff 0001 75 0002 7000")
+    full.session_expiry_interval = 0
+    full.receive_maximum = 65_535
+    full.maximum_packet_size = .None
+    full.topic_alias_maximum = 0
+    full.user_properties = []
+    full.will = .Some(mqtt.Will { topic: "w", payload: hex("ff"), qos: .AtLeastOnce, retain: true })
+    assert both_ways(.Connect(full), "10 1b 0004 4d515454 04 ec 000a 0002 6162 0001 77 0001 ff 0001 75 0002 7000", .V3_1_1)
+}
+
+test "the broker's answer to a connect request" {
+    assert both_ways(.ConnAck(ConnAck {}), "20 03 00 00 00")
+    let .ConnAck(a) = decode(hex("20 39 01 00 36 11 0000000a 21 0005 24 01 25 00 27 00000400 12 0002 6964 22 0007 1f 0002 6869 28 00 29 00 2a 00 13 0014 1a 0001 72 1c 0001 73 26 0001 6b 0001 76"), .V5)? else { assert false; return }
+    assert a.session_present && a.reason is .Success
+    assert a.session_expiry_interval == .Some(10) && a.receive_maximum == 5 && a.maximum_qos is .AtLeastOnce && !a.retain_available
+    assert a.maximum_packet_size == .Some(1024) && a.assigned_client_id == .Some("id") && a.topic_alias_maximum == 7 && a.message == "hi"
+    assert !a.wildcard_available && !a.identifiers_available && !a.shared_available && a.server_keep_alive == .Some(20)
+}
+
+test "MQTT 3.1.1 refusals are translated" {
+    for (code, want) in [
+        ("01", mqtt.ReasonCode.UnsupportedProtocolVersion), ("02", .ClientIdentifierNotValid), ("03", .ServerUnavailable), ("04", .BadUserNameOrPassword), ("05", .NotAuthorized),
+    ] {
+        let .ConnAck(a) = decode(hex("20 02 00 $code"), .V3_1_1)? else { assert false; return }
+        assert a.reason == want
+        assert encoded(.ConnAck(a), .V3_1_1) == hex("20 02 00 $code")
+    }
+    assert rejects("20 02 00 06", .V3_1_1)
+}
+
+test "a publish, both ways" {
+    let m = mqtt.Message { topic: "a/b", payload: hex("6869") }
+    assert both_ways(.Publish(Publish { message: m.clone() }), "30 08 0003 612f62 00 6869")
+    assert both_ways(.Publish(Publish { message: m.clone() }), "30 07 0003 612f62 6869", .V3_1_1)
+    m.qos = .ExactlyOnce
+    m.retain = true
+    m.duplicate = true
+    assert both_ways(.Publish(Publish { id: 10, message: m.clone() }), "3d 0a 0003 612f62 000a 00 6869")
+    m.properties = mqtt.Properties {
+        payload_format_indicator: true,
+        message_expiry_interval: .Some(9),
+        content_type: .Some("c"),
+        response_topic: .Some("r"),
+        correlation_data: .Some(hex("00ff")),
+        user_properties: [mqtt.UserProperty { name: "k", value: "1" }, mqtt.UserProperty { name: "k", value: "2" }],
+        subscription_identifiers: [1, 200],
+    }
+    m.topic = ""
+    assert both_ways(
+        .Publish(Publish { id: 10, topic_alias: 4, message: m }),
+        "3d 31 0000 000a 2a 0101 0200000009 230004 08000172 09000200ff 2600016b000131 2600016b000132 0b01 0bc801 03000163 6869",
+    )
+}
+
+test "a publish that breaks the rules is refused" {
+    // MQTT-3.3.1-4: QoS 3 doesn't exist. MQTT-3.3.1-2: QoS 0 is never a duplicate.
+    assert rejects("36 07 0001 61 0001 00 00") && rejects("38 04 0001 61 00")
+    // MQTT-2.2.1-4: packet identifiers aren't zero.
+    assert rejects("32 06 0001 61 0000 00")
+    // MQTT-3.3.2-2: no wildcards. MQTT-1.5.4-2: no null character. MQTT-1.5.4-1: valid UTF-8.
+    for topic in ["2b", "23", "00", "ff", "c0"] { assert rejects("30 04 0001 $topic 00") }
+    assert rejects("30 06 0003 eda080 00")
+    // An empty topic needs an alias, and an alias isn't zero.
+    assert rejects("30 03 0000 00") && rejects("30 02 0000", .V3_1_1) && rejects("30 06 0000 03 23 0000")
+    // MQTT-3.3.2-14: the response topic has no wildcards either.
+    assert rejects("30 08 0001 61 04 08 0001 23")
+    // A zero subscription identifier, and a payload format other than 0 or 1.
+    assert rejects("30 06 0001 61 02 0b 00") && rejects("30 06 0001 61 02 01 02")
+}
+
+test "MQTT-1.5.4-3: a byte order mark stays part of the text" {
+    let .Publish(p) = decode(hex("30 07 0004 efbbbf61 00"), .V5)? else { assert false; return }
+    assert p.message.topic.len() == 4
+}
+
+test "properties are checked against the packet they are in" {
+    // A repeated one, an unknown one, one from another packet, and lengths that don't add up.
+    assert rejects("30 0e 0001 61 0a 02 00000001 02 00000001") && rejects("30 05 0001 61 01 7f") && rejects("30 07 0001 61 03 21 0001")
+    assert rejects("30 05 0001 61 05 01") && rejects("30 06 0001 61 01 01 01") && rejects("20 05 00 00 03 21 0000") && rejects("20 07 00 00 05 27 00000000")
+    // A reason string and user properties are allowed on every answer.
+    let .Ack(a) = decode(hex("40 0f 0001 87 0b 1f 0001 6e 26 0001 6b 0001 76"), .V5)? else { assert false; return }
+    assert a.kind is .PubAck && a.id == 1 && a.reason is .NotAuthorized && a.message == "n"
+}
+
+test "a message keeps at most 1,024 user properties" {
+    let out = hex("0001 61")
+    push_varint_vec(mut out, 2_000 * 5)
+    for _ in 0..2_000 { out.push_bytes(hex("26 0000 0000")) }
+    let packet = hex("30")
+    push_varint_vec(mut packet, out.len())
+    packet.push_bytes(out)
+    let .Publish(p) = decode(packet, .V5)? else { assert false; return }
+    assert p.message.properties.user_properties.len() == 1_024
+}
+
+priv fn push_varint_vec(mut out: Vec<u8>, n: u64) {
+    let bytes = std.bytes.Bytes.new()
+    push_varint(mut bytes, n)
+    out.push_bytes(bytes)
+}
+
+test "acknowledgements leave out what is a success" {
+    for (kind, first) in [(AckKind.PubAck, "40"), (.PubRec, "50"), (.PubRel, "62"), (.PubComp, "70")] {
+        assert both_ways(.Ack(Ack { kind, id: 258 }), "$first 02 0102")
+        assert both_ways(.Ack(Ack { kind, id: 258 }), "$first 02 0102", .V3_1_1)
+        // The reason may come without properties.
+        assert both_ways(.Ack(Ack { kind, id: 258, reason: .PacketIdentifierNotFound }), "$first 03 0102 92")
+        assert rejects("$first 02 0000") && rejects("$first 01 01") && rejects("$first 03 0102 00", .V3_1_1)
+    }
+}
+
+test "MQTT-2.1.3-1: reserved flags are checked" {
+    for bytes in ["41 02 0001", "60 02 0001", "91 04 0001 00 00", "d1 00", "e1 01 00", "21 03 00 00 00"] { assert rejects(bytes) }
+}
+
+test "a subscribe request, both ways" {
+    let options = mqtt.SubscribeOptions { no_local: true, retain_as_published: true, retain_handling: .DoNotSend, subscription_identifier: .Some(300) }
+    let both: Vec<mqtt.Subscription> = [
+        mqtt.Subscription { filter: "a/#", qos: .ExactlyOnce, options },
+        mqtt.Subscription { filter: "b", qos: .AtLeastOnce, options: mqtt.SubscribeOptions { subscription_identifier: .Some(300) } },
+    ]
+    assert both_ways(.Subscribe(Subscribe { id: 7, subscriptions: both }), "82 10 0007 03 0b ac02 0003 612f23 2e 0001 62 01")
+    let plain: Vec<mqtt.Subscription> = [mqtt.Subscription { filter: "b", qos: .AtLeastOnce }]
+    assert both_ways(.Subscribe(Subscribe { id: 7, subscriptions: plain }), "82 06 0007 0001 62 01", .V3_1_1)
+    assert rejects("82 03 0007 00") && rejects("82 07 0007 00 0001 62 c0") && rejects("82 07 0007 00 0001 62 03")
+}
+
+test "answers to subscribe and unsubscribe requests" {
+    assert both_ways(.SubAck(SubAck { id: 7, reasons: [.Success, .GrantedQos2, .NotAuthorized] }), "90 06 0007 00 00 02 87")
+    assert both_ways(.SubAck(SubAck { id: 7, reasons: [.GrantedQos1, .UnspecifiedError] }), "90 04 0007 01 80", .V3_1_1)
+    assert both_ways(.Unsubscribe(Unsubscribe { id: 7, filters: ["a", "b"] }), "a2 09 0007 00 0001 61 0001 62")
+    assert both_ways(.UnsubAck(SubAck { id: 7, reasons: [.Success, .NoSubscriptionExisted] }), "b0 05 0007 00 00 11")
+    assert both_ways(.UnsubAck(SubAck { id: 7, reasons: [] }), "b0 02 0007", .V3_1_1)
+    assert rejects("90 03 0007 00") && rejects("90 04 0007 00 03") && rejects("90 03 0007 81", .V3_1_1)
+}
+
+test "pings and goodbyes" {
+    assert both_ways(.PingReq, "c0 00") && both_ways(.PingResp, "d0 00", .V3_1_1)
+    assert both_ways(.Disconnect(Disconnect {}), "e0 00") && both_ways(.Disconnect(Disconnect {}), "e0 00", .V3_1_1)
+    assert both_ways(.Disconnect(Disconnect { reason: .SessionTakenOver }), "e0 01 8e")
+    let .Disconnect(d) = decode(hex("e0 09 9c 07 1c 0001 78 1f 0000"), .V5)? else { assert false; return }
+    assert d.reason is .UseAnotherServer && d.message == ""
+    assert rejects("d0 01 00") && rejects("00 00") && rejects("f0 00", .V3_1_1)
+}
+
+test "a packet with bytes left over is refused" {
+    // The payload must not swallow them.
+    for whole in ["30 04 0001 61 00 ff", "d0 00 00", "40 02 0001 00"] { assert rejects(whole) }
+    assert rejects("90 05 0007 00") && rejects("40 05 0001 00 00 00")
+}
+
+test "every packet cut short is refused" {
+    for whole in [
+        "3d 31 0000 000a 2a 0101 0200000009 230004 08000172 09000200ff 2600016b000131 2600016b000132 0b01 0bc801 03000163 6869",
+        "20 39 01 00 36 11 0000000a 21 0005 24 01 25 00 27 00000400 12 0002 6964 22 0007 1f 0002 6869 28 00 29 00 2a 00 13 0014 1a 0001 72 1c 0001 73 26 0001 6b 0001 76",
+        "90 06 0007 00 00 02 87", "e0 09 9c 07 1c 0001 78 1f 0000",
+    ] {
+        let bytes = hex(whole)
+        // Up to where a shorter packet would be valid again.
+        let least: u64 = if bytes[0] == 0x3d { 49 } else if bytes[0] == 0x90 { 4 } else if bytes[0] == 0xe0 { 8 } else { bytes.len() - 3 }
+        for n in 0..least - 2 {
+            let short: Vec<u8> = [bytes[0], n.to_u8()]
+            short.push_bytes(bytes.view_of()[2..2 + n])
+            if bytes[0] == 0xe0 && n < 2 { continue }
+            assert (try decode(short, .V5)) is .Err(.Protocol(_))
+        }
+    }
+}

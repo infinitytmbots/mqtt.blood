@@ -1,0 +1,68 @@
+/// URLs and settings.
+namespace mqtt.tests
+
+priv fn config_error(url: str) -> str {
+    match (try mqtt.Config.from_url(url)) {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "a URL names the transport, the broker and the login" {
+    let c = mqtt.Config.from_url("mqtt://localhost")?
+    assert c.transport is .Tcp && c.host == "localhost" && c.port == 1883 && c.username is .None && c.password is .None
+    let d = mqtt.Config.from_url("mqtts://us%40er:p%3Aw%2F@Broker.example.com:8884/")?
+    assert d.transport is .Tls && d.host == "broker.example.com" && d.port == 8884 && d.username == .Some("us@er") && d.password == .Some(std.bytes.of_str("p:w/"))
+    assert mqtt.Config.from_url("mqtts://h")?.port == 8883 && mqtt.Config.from_url("ws://h")?.port == 80 && mqtt.Config.from_url("wss://h")?.port == 443
+    let w = mqtt.Config.from_url("wss://h:8084/mqtt?token=a%20b")?
+    assert w.transport is .WebSocketTls && w.path == "/mqtt?token=a%20b" && mqtt.Config.from_url("ws://h")?.path == "/"
+    let v6 = mqtt.Config.from_url("mqtt://[::1]:1884")?
+    assert v6.host == "::1" && v6.port == 1884
+    let only_name = mqtt.Config.from_url("mqtt://user@h")?
+    assert only_name.username == .Some("user") && only_name.password is .None
+}
+
+test "a wrong URL is refused, and never quoted" {
+    for bad in [
+        "", "localhost", "http://SECRET", "tcp:/SECRET", "mqtt://", "mqtt://:1883", "mqtt://h:0", "mqtt://h:65536", "mqtt://h:SECRET", "mqtt://h:1883:2", "mqtt://[::1", "mqtt://[SECRET]",
+        "mqtt://u:SECRET@", "mqtt://u:SEC@RET@h", "mqtt://u:SEC:RET@h", "mqtt://:SECRET@h", "mqtt://u:SECRET%zz@h", "mqtt://u:%ffSECRET@h ", "mqtt://h/SECRET", "mqtt://h?SECRET=1", "mqtt://u:SEC/RET@h",
+        "mqtt://u:SECRET#@h", "ws://h/SECRET path", "ws://h/a\r\nSECRET: x", "ws://h/#SECRET", "mqtt://h SECRET", "mqtt://%ff",
+    ] {
+        let said = config_error(bad)
+        assert !said.is_empty() && !said.contains("SEC")
+    }
+}
+
+test "printing the settings hides the login" {
+    let c = mqtt.Config.from_url("wss://bob:SECRET@h/x?token=SECRET")?
+    let shown = "$c"
+    assert !shown.contains("SECRET") && !shown.contains("bob") && shown.contains("redacted")
+}
+
+priv fn settings_error(change: (mut mqtt.Config) -> ()) -> bool {
+    let c = mqtt.Config { host: "h" }
+    change(mut c)
+    (try c.validate()) is .Err(.Config(_))
+}
+
+test "settings that can't work are refused" {
+    mqtt.Config { host: "h" }.validate()?
+    assert settings_error() { mut c => c.host = "" }
+    assert settings_error() { mut c => c.client_id = "a\0" }
+    assert settings_error() { mut c => c.receive_maximum = 0 }
+    assert settings_error() { mut c => c.max_packet_size = 1 }
+    assert settings_error() { mut c => c.send_queue = 0 }
+    assert settings_error() { mut c => c.send_queue = 60_000 }
+    assert settings_error() { mut c => c.path = "/x HTTP/1.1\r\nA: b" }
+    assert settings_error() { mut c => c.path = "x" }
+    assert settings_error() { mut c => c.reconnect_max_ms = c.reconnect_min_ms - 1 }
+    assert settings_error() { mut c => c.will = .Some(mqtt.Will { topic: "a/#", payload: [] }) }
+    // MQTT 3.1.1 needs a name to go with a password, and an id to come back to a session.
+    assert settings_error() { mut c => { c.version = .V3_1_1; c.password = .Some([1]) } }
+    assert settings_error() { mut c => { c.version = .V3_1_1; c.clean_start = false } }
+    // Settings that only MQTT 5 has aren't dropped in silence.
+    assert settings_error() { mut c => { c.version = .V3_1_1; c.session_expiry_interval = 5 } }
+    assert settings_error() { mut c => { c.version = .V3_1_1; c.topic_alias_maximum = 5 } }
+    assert settings_error() { mut c => { c.version = .V3_1_1; c.user_properties = [mqtt.UserProperty { name: "a", value: "b" }] } }
+    assert settings_error() { mut c => { c.version = .V3_1_1; c.will = .Some(mqtt.Will { topic: "a", payload: [], delay_interval: 1 }) } }
+}

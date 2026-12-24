@@ -1,0 +1,12 @@
+[package]
+name = "mqtt-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rumqttc = { version = "0.25", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+lto = "thin"

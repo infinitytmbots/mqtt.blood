@@ -1,0 +1,186 @@
+/// Client settings, and the URLs they are read from.
+namespace mqtt
+
+/// How to reach the broker.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    /// `mqtt://`. Everything, passwords included, travels as plain text.
+    Tcp,
+    /// `mqtts://`.
+    Tls,
+    /// `ws://`. Plain text, like `Tcp`.
+    WebSocket,
+    /// `wss://`.
+    WebSocketTls,
+}
+
+/// Everything a [[Client]] can be told. Every field but `host` has a default.
+pub struct Config {
+    /// A host name, or an IPv4 or IPv6 address without brackets.
+    pub host: str,
+    pub port: u16 = 1883,
+    pub transport: Transport = .Tcp,
+    /// The path and query of the WebSocket's URL.
+    pub path: str = "/",
+    pub version: Version = .V5,
+    /// Names this client to the broker. A second client with the same id throws the first one out.
+    /// Empty makes up a random one.
+    pub client_id: str = "",
+    pub username: Option<str> = .None,
+    pub password: Option<Vec<u8>> = .None,
+    /// Forget what the broker kept from an earlier run: subscriptions, and messages that arrived in
+    /// the meantime.
+    pub clean_start: bool = true,
+    /// Seconds the broker keeps the session after the connection ends. `0xffff_ffff` is forever.
+    /// MQTT 5 only: with 3.1.1, `clean_start: false` keeps it.
+    pub session_expiry_interval: u32 = 0,
+    /// Seconds without traffic after which the client pings the broker. 0 turns that off. The
+    /// broker can overrule it.
+    pub keep_alive: u16 = 60,
+    pub will: Option<Will> = .None,
+    /// Sent to the broker when connecting.
+    pub user_properties: Vec<UserProperty> = [],
+    /// Deadline for connecting, including TLS and login. Blocking DNS can overrun it.
+    pub connect_timeout_ms: u64 = 10_000,
+    /// Limit for each `publish`, `subscribe`, `unsubscribe` and `flush`. 0 means none.
+    pub timeout_ms: u64 = 30_000,
+    /// Connect again when the connection breaks.
+    pub reconnect: bool = true,
+    /// The first wait before connecting again. It doubles each time, with some randomness, up to
+    /// `reconnect_max_ms`.
+    pub reconnect_min_ms: u64 = 1_000,
+    pub reconnect_max_ms: u64 = 60_000,
+    /// Messages that may wait to be sent or acknowledged.
+    pub send_queue: u64 = 1_000,
+    /// Inbox capacity across sessions on both versions. Reliable deliveries pause when full.
+    /// MQTT 5 also advertises this to the broker. [[Status.dropped]] counts excess QoS 0.
+    pub receive_maximum: u16 = 1_000,
+    /// The largest packet to accept from the broker, in bytes.
+    pub max_packet_size: u32 = 1_048_576,
+    /// How many topics the broker may shorten to a number. MQTT 5 only.
+    pub topic_alias_maximum: u16 = 0,
+    /// Shorten topics to numbers when publishing, as far as the broker allows. MQTT 5 only.
+    pub auto_topic_alias: bool = false,
+    /// Leave acknowledging messages to you: see [[Client.ack]].
+    pub manual_acks: bool = false,
+    /// PEM file with the certificate authorities to trust instead of the system's.
+    pub tls_ca_file: str = "",
+}
+
+/// The settings, with the login and the path hidden. A path can hold a token.
+impl std.Show for Config {
+    fn show(c: Self, mut out: str) {
+        out.push("Config { host: \"${c.host}\", port: ${c.port}, transport: ${c.transport}, version: ${c.version}, client_id: \"${c.client_id}\"")
+        if c.username is .Some(_) || c.password is .Some(_) { out.push(", login: <redacted>") }
+        if c.path != "/" { out.push(", path: <redacted>") }
+        out.push(" }")
+    }
+}
+
+/// Reads `mqtt://`, `mqtts://`, `ws://` or `wss://`, then `user:password@` if there is a login, and
+/// `host:port`. Special characters in the login must be percent-encoded.
+///
+/// URLs hold passwords, and a typo can put one anywhere, so errors never quote the URL.
+pub fn Config.from_url(url: str) -> Config from {} fails { Error } {
+    let (transport, start): (Transport, u64) = if url.starts_with("mqtt://") { (.Tcp, 7) } else if url.starts_with("mqtts://") { (.Tls, 8) }
+        else if url.starts_with("ws://") { (.WebSocket, 5) } else if url.starts_with("wss://") { (.WebSocketTls, 6) }
+        else { fail .Config("the URL must start with mqtt://, mqtts://, ws:// or wss://") }
+    let bytes: [u8] = url
+    for b in bytes { if b <= ' ' || b == 0x7f { fail .Config("the URL has a space or control character") } }
+    if std.bytes.find_byte(bytes, 0, bytes.len(), '#') < bytes.len() { fail .Config("the URL has a #, which must be percent-encoded") }
+    let end = std.bytes.find_byte2(bytes, start, bytes.len(), '/', '?')
+    // An unescaped `/` in the password would end the host early and leave the `@` behind it.
+    if !internal.is_websocket(transport) && std.bytes.find_byte(bytes, end, bytes.len(), '@') < bytes.len() { fail bad_login() }
+    let authority: str = url[start..end]
+    let at = std.bytes.rfind_byte(authority, '@')
+    let (host, port) = split_host(authority[(if at is .Some(i) { i + 1 } else { 0 })..])?
+    let default_port: u16 = match transport {
+        .Tcp => 1883,
+        .Tls => 8883,
+        .WebSocket => 80,
+        .WebSocketTls => 443,
+    }
+    let c = Config { host, port: port ?? default_port, transport }
+    if at is .Some(i) { read_login(mut c, authority[0..i])? }
+    let tail: str = url[end..]
+    if internal.is_websocket(transport) {
+        c.path = if tail.starts_with("?") { "/$tail" } else if tail.is_empty() { "/" } else { tail.clone() }
+    } else if !tail.is_empty() && tail != "/" {
+        fail .Config("an mqtt:// URL ends after the port: other settings are fields of mqtt.Config")
+    }
+    c
+}
+
+priv fn bad_login() -> Error { .Config("special characters in the username and password must be percent-encoded") }
+
+priv fn read_login(mut c: Config, text: str) fails { Error } {
+    let colon = std.text.find_byte_in(text, 0, text.len(), ':')
+    let password: str = text[std.num.min(colon + 1, text.len())..]
+    if text.contains("@") || password.contains(":") { fail bad_login() }
+    if colon == 0 { fail .Config("the username is empty") }
+    c.username = .Some(std.bytes.to_str(percent_decoded(text[0..colon])?) ?? fail .Config("the username isn't valid UTF-8"))
+    if colon < text.len() { c.password = .Some(percent_decoded(password)?) }
+}
+
+priv fn percent_decoded(text: str) -> Vec<u8> from {} fails { Error } {
+    try { std.enc.percent_decode_bytes(text)? } catch { std.Malformed { .. } => fail .Config("the login has a % that isn't followed by two hex digits") }
+}
+
+/// Reads `host`, `host:port` or `[::1]:port`.
+priv fn split_host(text: str) -> (str, Option<u16>) from {} fails { Error } {
+    let bracketed = text.starts_with("[")
+    let from: u64 = if bracketed { 1 } else { 0 }
+    let to = std.text.find_byte_in(text, 0, text.len(), if bracketed { ']' } else { ':' })
+    if bracketed && (to == text.len() || (try std.sys.Ipv6Addr.parse(text[1..to])) is .Err(_)) { fail .Config("the address in brackets isn't an IPv6 address") }
+    let host: str = std.text.lower(text[from..to])
+    if host.is_empty() { fail .Config("the host is missing") }
+    let name: [u8] = host
+    for b in name { if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' && b != ':' { fail .Config("the host has a character that isn't allowed") } }
+    let rest: str = text[(if bracketed { to + 1 } else { to })..]
+    if rest.is_empty() { return (host, .None) }
+    let digits: str = rest[1..]
+    if !rest.starts_with(":") || digits.is_empty() || digits.len() > 5 { fail bad_port() }
+    let n: u64 = 0
+    let all: [u8] = digits
+    for b in all {
+        if !std.text.is_ascii_digit(b) { fail bad_port() }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if n == 0 || n > 65_535 { fail bad_port() }
+    (host, .Some(n.to_u16()))
+}
+
+priv fn bad_port() -> Error { .Config("a port must be a number between 1 and 65535") }
+
+/// Fails if the settings can't work together. Connecting does this first.
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.host.is_empty() { fail .Config("the host is missing") }
+    // Both go into the WebSocket's HTTP request.
+    for b in std.bytes.of_str(c.host.concat(c.path)) { if b <= ' ' || b == 0x7f { fail .Config("the host or path has a space or control character") } }
+    if !c.path.starts_with("/") { fail .Config("the path must start with /") }
+    if c.receive_maximum == 0 { fail .Config("receive_maximum must be at least 1") }
+    if c.send_queue == 0 || c.send_queue > 50_000 { fail .Config("send_queue must be between 1 and 50000") }
+    if c.max_packet_size < 128 { fail .Config("max_packet_size must be at least 128") }
+    if c.reconnect_min_ms == 0 || c.reconnect_max_ms < c.reconnect_min_ms { fail .Config("reconnect_max_ms must not be below reconnect_min_ms, which must be at least 1") }
+    if c.connect_timeout_ms == 0 { fail .Config("connect_timeout_ms must be at least 1") }
+    try {
+        internal.check_text(c.client_id, "client_id")?
+        if c.username is .Some(name) { internal.check_text(name, "the username")? }
+        if c.password is .Some(secret) && secret.len() > internal.MAX_LEN { fail .Config("the password is too long") }
+        internal.check_user_properties(c.user_properties)?
+        if c.will is .Some(w) {
+            internal.check_topic(w.topic, "the will's topic")?
+            if w.payload.len() > internal.MAX_LEN { fail .Config("the will's payload is longer than ${internal.MAX_LEN} bytes") }
+            internal.check_properties(w.properties, c.version)?
+        }
+    } catch {
+        Error.Argument(why) => fail .Config(why),
+        e => fail e,
+    }
+    if c.version is .V5 { return }
+    if c.password is .Some(_) && c.username is .None { fail .Config("MQTT 3.1.1 needs a username to go with a password") }
+    if !c.clean_start && c.client_id.is_empty() { fail .Config("clean_start: false needs a client_id to find the session by") }
+    let only_v5 = c.session_expiry_interval != 0 || c.topic_alias_maximum != 0 || c.auto_topic_alias || !c.user_properties.is_empty()
+        || (if c.will is .Some(w) { w.delay_interval != 0 } else { false })
+    if only_v5 { fail .Config("session_expiry_interval, topic aliases, user_properties and a will's delay_interval need MQTT 5") }
+}

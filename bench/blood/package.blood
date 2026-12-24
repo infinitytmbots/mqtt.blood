@@ -1,0 +1,6 @@
+/// The Blood side of the benchmark. `run.sh` puts it in a workspace with the library.
+Package {
+    name: "mqtt-bench"
+    entry: "bench.main"
+    deps: [Dep { name: "mqtt", caps: [.Clock, .Fs, .Net, .Random] }]
+}

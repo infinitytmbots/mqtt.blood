@@ -1,0 +1,298 @@
+/// Everything that reads data from the network or the user, fed with generated and damaged input,
+/// and the delivery promises, checked with connections that break at random.
+namespace mqtt.internal
+
+priv fn damage(mut random: std.Tape, mut bytes: Vec<u8>) {
+    for _ in 0..random.pick(4) + 1 {
+        if bytes.is_empty() { return }
+        let at = random.pick(bytes.len())
+        match random.pick(5) {
+            0 => bytes.truncate(at),
+            1 => bytes.push(random.draw<u8>()),
+            2 => { bytes[at] = random.pick(4).to_u8() },
+            3 => { bytes[at] = bytes[at] ^ (1u8 << random.pick(8).to_u8()) },
+            _ => { bytes[at] = random.draw<u8>() },
+        }
+    }
+}
+
+priv fn text(mut random: std.Tape) -> str { ["", "a", "a/b", "é", "$$share/g/a", "x".repeat(200)][random.pick(6)].clone() }
+
+priv fn name(mut random: std.Tape) -> str { ["a", "a/b", "é/x", "x".repeat(130)][random.pick(4)].clone() }
+
+priv fn some_properties(mut random: std.Tape) -> mqtt.Properties {
+    if random.pick(2) == 0 { return mqtt.Properties {} }
+    mqtt.Properties {
+        payload_format_indicator: random.pick(2) == 0,
+        message_expiry_interval: if random.pick(2) == 0 { .None } else { .Some(random.draw<u32>()) },
+        content_type: if random.pick(2) == 0 { .None } else { .Some(text(mut random)) },
+        response_topic: if random.pick(2) == 0 { .None } else { .Some(name(mut random)) },
+        correlation_data: if random.pick(2) == 0 { .None } else { .Some([random.draw<u8>() for _ in 0..random.pick(5)]) },
+        user_properties: [mqtt.UserProperty { name: text(mut random), value: text(mut random) } for _ in 0..random.pick(3)],
+    }
+}
+
+priv fn some_reason(mut random: std.Tape) -> mqtt.ReasonCode { mqtt.ReasonCode.from_value([0u8, 1, 2, 0x10, 0x11, 0x80, 0x87, 0x91, 0x97][random.pick(9)]) }
+
+priv fn some_id(mut random: std.Tape) -> u16 { random.pick(6).to_u16() + 1 }
+
+/// Any packet a broker may send.
+priv fn some_packet(mut random: std.Tape) -> Packet {
+    match random.pick(9) {
+        0 => .ConnAck(ConnAck { session_present: random.pick(2) == 0, receive_maximum: random.pick(5).to_u16() + 1, message: text(mut random), topic_alias_maximum: random.pick(3).to_u16() }),
+        1 | 2 | 3 => {
+            let qos = mqtt.QoS.from_value(random.pick(3).to_u8()) ?? .AtMostOnce
+            let id: u16 = if qos is .AtMostOnce { 0 } else { some_id(mut random) }
+            let duplicate = !(qos is .AtMostOnce) && random.pick(2) == 0
+            let topic_alias = random.pick(4).to_u16()
+            let topic: str = if topic_alias != 0 && random.pick(2) == 0 { "" } else { name(mut random) }
+            let payload = [random.draw<u8>() for _ in 0..random.pick(6)]
+            .Publish(Publish { id, topic_alias, message: mqtt.Message { topic, payload, qos, duplicate, retain: random.pick(2) == 0, properties: some_properties(mut random) } })
+        },
+        4 | 5 => .Ack(Ack { kind: [AckKind.PubAck, .PubRec, .PubRel, .PubComp][random.pick(4)], id: some_id(mut random), reason: some_reason(mut random) }),
+        6 => .SubAck(SubAck { id: some_id(mut random), reasons: [mqtt.ReasonCode.from_value([0u8, 1, 2, 0x87][random.pick(4)])] }),
+        7 => .UnsubAck(SubAck { id: some_id(mut random), reasons: [some_reason(mut random)] }),
+        _ => if random.pick(2) == 0 { .PingResp } else { .Disconnect(Disconnect { reason: some_reason(mut random), message: text(mut random) }) },
+    }
+}
+
+test "every packet reads back as it was written" (seed: u64, mut random: std.Tape) {
+    let p = some_packet(mut random)
+    let out = std.bytes.Bytes.new()
+    write(mut out, p, .V5)
+    let back = decode(out, .V5)?
+    assert back == p
+    if p is .Publish(m) {
+        let options = mqtt.PublishOptions { qos: m.message.qos, retain: m.message.retain, properties: m.message.properties.clone() }
+        if m.topic_alias == 0 { assert publish_len(m.message.topic, m.message.payload, options, .V5) == out.len() }
+    }
+}
+
+test "a damaged packet is refused or read, never a trap" (seed: u64, mut random: std.Tape) {
+    let out = std.bytes.Bytes.new()
+    write(mut out, some_packet(mut random), .V5)
+    let bytes = out.view_of().to_vec()
+    damage(mut random, mut bytes)
+    let version: mqtt.Version = if random.pick(3) == 0 { .V3_1_1 } else { .V5 }
+    let framed = try next_frame(bytes, 1_000)
+    assert framed is .Ok(_) || framed is .Err(.Protocol(_))
+    match (try decode(bytes, version)) {
+        .Err(e) => assert e is .Protocol(_),
+        // What was accepted is valid, so it survives another round.
+        .Ok(p) => {
+            let again = std.bytes.Bytes.new()
+            write(mut again, p, version)
+            assert decode(again, version)? == p
+        },
+    }
+}
+
+test "a session survives anything a broker says" (seed: u64, mut random: std.Tape) {
+    let c = mqtt.Config { host: "h", client_id: "me", session_expiry_interval: 60, topic_alias_maximum: 2, receive_maximum: 3, send_queue: 4, auto_topic_alias: true }
+    c.manual_acks = random.pick(2) == 0
+    let s = Session.new(c, 0)
+    let held: Vec<mqtt.Message> = []
+    s.connect(0)
+    for _ in 0..random.pick(40) {
+        match random.pick(8) {
+            0 => { let _ = try s.publish(name(mut random), "x", mqtt.PublishOptions { qos: mqtt.QoS.from_value(random.pick(3).to_u8()) ?? .AtMostOnce }, random.pick(2) == 0, 0) },
+            1 => { let _ = try s.subscribe([mqtt.Subscription { filter: "a" }]) },
+            2 => if s.take_message() is .Some(m) { held.push(m) },
+            3 => s.acknowledge(held.pop() ?? mqtt.Message { topic: "", payload: [] }),
+            4 => {
+                s.pump(0)
+                let n = s.take_output().len()
+                s.wrote(n, 0)
+            },
+            _ => {
+                let out = std.bytes.Bytes.new()
+                write(mut out, some_packet(mut random), .V5)
+                let bytes = out.view_of().to_vec()
+                if random.pick(6) == 0 { damage(mut random, mut bytes) }
+                if (try s.receive(bytes, 0)) is .Err(_) {
+                    s.connection_lost("gone")
+                    s.connect(0)
+                }
+            },
+        }
+        assert s.unacknowledged() <= 4 && s.incoming.len() <= 3 && s.counted <= s.inflight.len() && s.inbox.len() <= 3
+    }
+}
+
+test "a damaged WebSocket stream is refused or read, never a trap" (seed: u64, mut random: std.Tape) {
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..random.pick(5) {
+        let n = [0u64, 5, 125, 126, 300][random.pick(5)]
+        raw.push_byte([0x82u8, 0x02, 0x80, 0x89, 0x8a][random.pick(5)])
+        if n < 126 { raw.push_byte(n.to_u8()) } else {
+            raw.push_byte(126)
+            raw.push_u16_be(n.to_u16())
+        }
+        raw.push_bytes(std.bytes.of_str("x".repeat(n)))
+    }
+    let bytes = raw.view_of().to_vec()
+    damage(mut random, mut bytes)
+    let ws = WebSocket {}
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + random.pick(60) + 1, bytes.len())
+        input.push_bytes(bytes[at..end])
+        at = end
+        if (try ws.unframe(mut input, mut out)) is .Err(_) { break }
+    }
+    assert out.len() <= bytes.len()
+    let head: Vec<u8> = std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n")
+    damage(mut random, mut head)
+    let _ = try read_upgrade(head, "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+test "a URL is refused or read, and never quoted" (seed: u64, mut random: std.Tape) {
+    let pieces = ["mqtt://", "mqtts://", "ws://", "wss://", "SECRET", ":", "@", "/", "?", "#", "%", "%41", "[::1]", "[", "]", "h", "1883", "99999", ".", "é", " ", "\0", "\r\n"]
+    let url = if random.pick(2) == 0 { "" } else { "mqtt://u:SECRET@h" }
+    for _ in 0..random.pick(12) { url.push(pieces[random.pick(pieces.len())]) }
+    let said = match (try mqtt.Config.from_url(url)) {
+        .Ok(c) => if (try c.validate()) is .Err(e) { "$e" } else { "" },
+        .Err(e) => "$e",
+    }
+    assert !said.contains("SECRET")
+}
+
+/// The definition of a match, level by level.
+priv fn matches_slowly(filter: str, topic: str) -> bool {
+    let f = filter.split("/")
+    let t = topic.split("/")
+    if topic.starts_with("$$") && (f[0] == "+" || f[0] == "#") { return false }
+    for i in 0..f.len() {
+        if f[i] == "#" { return true }
+        if i >= t.len() || (f[i] != "+" && f[i] != t[i]) { return false }
+    }
+    f.len() == t.len()
+}
+
+test "matching agrees with its definition" (seed: u64, mut random: std.Tape) {
+    let topic = ""
+    for _ in 0..random.pick(6) + 1 { topic.push(["a", "b", "/", "$$", "ab"][random.pick(5)]) }
+    let levels = [["a", "b", "", "+", "ab", "$$"][random.pick(6)].clone() for _ in 0..random.pick(4) + 1]
+    if random.pick(3) == 0 { levels.push("#") }
+    let filter = std.text.join(levels, "/")
+    if filter.is_empty() { return }
+    check_filter(filter)?
+    assert mqtt.matches(filter, topic) == matches_slowly(filter, topic)
+}
+
+// ---- Delivery ----
+
+/// A broker that keeps its side of the session when the connection breaks.
+priv struct Model {
+    priv delivered: Vec<str>,
+    /// QoS 2 ids between PUBLISH and PUBREL.
+    priv open: Vec<u16>,
+    /// Messages for the client: text, id, QoS, and whether PUBREC came.
+    priv outgoing: Vec<(str, u16, mqtt.QoS, bool)>,
+    priv answers: Vec<Packet>,
+}
+
+priv fn Model.hear(mut b: Model, p: Packet) {
+    match p {
+        .Connect(_) => {
+            b.answers = [.ConnAck(ConnAck { session_present: true, receive_maximum: 3 })]
+            for (body, id, qos, received) in b.outgoing {
+                b.answers.push(if received { Packet.Ack(Ack { kind: .PubRel, id }) } else { to_client(body, id, qos, true) })
+            }
+        },
+        .Publish(m) => {
+            let known = m.message.qos is .ExactlyOnce && b.open.contains(m.id)
+            if !known { b.delivered.push(m.message.text() ?? "?") }
+            match m.message.qos {
+                .AtMostOnce => (),
+                .AtLeastOnce => b.answers.push(.Ack(Ack { kind: .PubAck, id: m.id })),
+                .ExactlyOnce => {
+                    if !known { b.open.push(m.id) }
+                    b.answers.push(.Ack(Ack { kind: .PubRec, id: m.id }))
+                },
+            }
+        },
+        .Ack(a) => match a.kind {
+            .PubRel => {
+                b.open.retain() { id => id != a.id }
+                b.answers.push(.Ack(Ack { kind: .PubComp, id: a.id }))
+            },
+            .PubRec => {
+                for one in mut b.outgoing { if one.1 == a.id { one.3 = true } }
+                b.answers.push(.Ack(Ack { kind: .PubRel, id: a.id }))
+            },
+            _ => b.outgoing.retain() { one => one.1 != a.id },
+        },
+        _ => (),
+    }
+}
+
+priv fn to_client(body: str, id: u16, qos: mqtt.QoS, duplicate: bool) -> Packet {
+    .Publish(Publish { id, message: mqtt.Message { topic: "t", payload: std.bytes.of_str(body), qos, duplicate } })
+}
+
+/// Moves up to `most` packets from the client to the broker, and the answers back. Whatever is
+/// left when the connection breaks is lost.
+priv fn exchange_some(mut s: Session, mut b: Model, most: u64) -> bool fails { mqtt.Error } {
+    s.pump(0)
+    let bytes = s.take_output()
+    s.wrote(bytes.len(), 0)
+    let left = most
+    let at: u64 = 0
+    while at < bytes.len() {
+        if left == 0 { return false }
+        left -= 1
+        let .Some(f) = next_frame(bytes.view_range(at, bytes.len()), MAX_PACKET_SIZE)? else { fail .Protocol("cut short") }
+        b.hear(decode(bytes.view_range(at, at + f.length), .V5)?)
+        at += f.length
+    }
+    let answers = std.mem.replace(mut b.answers, [])
+    for p in answers {
+        if left == 0 { return false }
+        left -= 1
+        let out = std.bytes.Bytes.new()
+        write(mut out, p, .V5)
+        s.receive(out, 0)?
+    }
+    true
+}
+
+test "QoS 1 arrives at least once and QoS 2 exactly once, however often the connection breaks" (seed: u64, mut random: std.Tape) {
+    let c = mqtt.Config { host: "h", client_id: "me", session_expiry_interval: 60, clean_start: false, receive_maximum: 4 }
+    let s = Session.new(c, random.pick(3).to_u16())
+    let b = Model { delivered: [], open: [], outgoing: [], answers: [] }
+    let received: Vec<str> = []
+    let sent: u64 = 0
+    let offered: u64 = 0
+    s.connect(0)
+    for round in 0u64..80 {
+        // The last rounds are calm, so that everything can finish.
+        let calm = round >= 40
+        if !calm && random.pick(2) == 0 {
+            let _ = s.publish("t", "$sent", mqtt.PublishOptions { qos: if sent % 2 == 0 { .AtLeastOnce } else { .ExactlyOnce } }, false, 0)?
+            sent += 1
+        }
+        if !calm && random.pick(2) == 0 && b.outgoing.len() < 4 && s.is_connected() {
+            let qos: mqtt.QoS = if offered % 2 == 0 { .AtLeastOnce } else { .ExactlyOnce }
+            let id = (offered + 1).to_u16()
+            b.outgoing.push(("$offered", id, qos, false))
+            b.answers.push(to_client("$offered", id, qos, false))
+            offered += 1
+        }
+        if random.pick(3) != 0 || calm { while s.take_message() is .Some(m) { received.push(m.text()?) } }
+        if !exchange_some(mut s, mut b, if calm { 1_000 } else { random.pick(8) })? {
+            s.connection_lost("gone")
+            s.connect(0)
+            b.answers.clear()
+        }
+    }
+    assert s.unacknowledged() == 0 && b.outgoing.is_empty() && s.take_failure() is .None
+    for (all, count) in [(b.delivered.clone(), sent), (received.clone(), offered)] {
+        for i in 0..count {
+            let times = [1u8 for x in all if x == "$i"].len()
+            assert if i % 2 == 0 { times >= 1 } else { times == 1 }
+        }
+    }
+}

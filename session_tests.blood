@@ -1,0 +1,840 @@
+/// The client's side of the protocol, without a network: what it sends, in which order, and what
+/// it makes of the answers.
+namespace mqtt.internal
+
+priv const S: u64 = 1_000_000_000
+
+priv fn started(change: (mut mqtt.Config) -> () from { change }) -> Session {
+    let c = mqtt.Config { host: "h", client_id: "me" }
+    change(mut c)
+    Session.new(c, 0)
+}
+
+/// Every packet written since the last call.
+priv fn sent(mut s: Session) -> Vec<Packet> fails { mqtt.Error } {
+    s.pump(0)
+    let bytes = s.take_output()
+    let out: Vec<Packet> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(f) = next_frame(bytes.view_range(at, bytes.len()), MAX_PACKET_SIZE)? else { fail .Protocol("cut short") }
+        out.push(decode(bytes.view_range(at, at + f.length), s.config.version)?)
+        at += f.length
+    }
+    s.wrote(bytes.len(), 0)
+    out
+}
+
+priv fn hear(mut s: Session, p: Packet) fails { mqtt.Error } {
+    let out = std.bytes.Bytes.new()
+    write(mut out, p, s.config.version)
+    s.receive(out, 0)?
+}
+
+/// A session that is connected, with what it sent so far thrown away.
+priv fn connected(change: (mut mqtt.Config) -> () from { change }, answer: ConnAck = ConnAck {}) -> Session fails { mqtt.Error } {
+    let s = started(change)
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(answer.clone()))?
+    let _ = sent(mut s)?
+    s
+}
+
+/// Loses the connection, and gets the next one going.
+priv fn reconnect(mut s: Session, session_present: bool) fails { mqtt.Error } {
+    s.connection_lost("gone")
+    s.connect(0)
+    let first = sent(mut s)?
+    if !(first.len() == 1 && first[0] is .Connect(_)) { fail .Protocol("only CONNECT may be sent before CONNACK") }
+    hear(mut s, .ConnAck(ConnAck { session_present }))?
+}
+
+priv fn at(qos: mqtt.QoS) -> mqtt.PublishOptions { mqtt.PublishOptions { qos } }
+
+priv fn ack(kind: AckKind, id: u16) -> Packet { .Ack(Ack { kind, id }) }
+
+priv fn message(topic: str, qos: mqtt.QoS, id: u16) -> Packet { .Publish(Publish { id, message: mqtt.Message { topic: topic.clone(), payload: std.bytes.of_str("x"), qos } }) }
+
+/// The same message again, as a broker sends it when it got no answer.
+priv fn resent(topic: str, qos: mqtt.QoS, id: u16) -> Packet { .Publish(Publish { id, message: mqtt.Message { topic: topic.clone(), payload: std.bytes.of_str("x"), qos, duplicate: true } }) }
+
+/// The id of the only packet in `all`, which must be a PUBLISH.
+priv fn publish_id(all: Vec<Packet>) -> u16 { if all.len() == 1 && all[0] is .Publish(p) { p.id } else { 0 } }
+
+priv fn done(mut s: Session, ticket: u64) -> bool { s.take_result(ticket) is .Some(.Ok(_)) }
+
+test "MQTT-3.1.0-1: nothing is sent before the broker accepted the connection" {
+    let s = started() { _c => () }
+    let _ = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    s.connect(0)
+    let first = sent(mut s)?
+    assert first.len() == 1 && first[0] is .Connect(c) && c.client_id == "me" && c.clean_start && c.receive_maximum == 1_000 && c.maximum_packet_size == .Some(1_048_576)
+    assert !s.is_connected()
+    hear(mut s, .ConnAck(ConnAck {}))?
+    assert s.is_connected() && publish_id(sent(mut s)?) != 0
+}
+
+test "anything but an answer to the connect request is refused at first, and a second answer later" {
+    let s = started() { _c => () }
+    s.connect(0)
+    assert (try hear(mut s, .PingResp)) is .Err(.Protocol(_))
+    let t = connected() { _c => () }?
+    assert (try hear(mut t, .ConnAck(ConnAck {}))) is .Err(.Protocol(_))
+    // Packets only a client may send.
+    for p in [Packet.PingReq, .Subscribe(Subscribe { id: 1, subscriptions: [mqtt.Subscription { filter: "a" }] })] { assert (try hear(mut t, p)) is .Err(.Protocol(_)) }
+}
+
+test "MQTT-3.2.2-4: a session nobody asked for is refused" {
+    let s = started() { _c => () }
+    s.connect(0)
+    assert (try hear(mut s, .ConnAck(ConnAck { session_present: true }))) is .Err(.Protocol(_))
+}
+
+test "a refused connection carries the broker's reason" {
+    let s = started() { _c => () }
+    s.connect(0)
+    let e = try hear(mut s, .ConnAck(ConnAck { reason: .NotAuthorized, message: "no" }))
+    assert e is .Err(why) && why == .ConnectionRefused { reason: .NotAuthorized, message: "no" }
+}
+
+test "QoS 0 is done once it is written" {
+    let s = connected() { _c => () }?
+    let ticket = s.publish("a", "1", at(.AtMostOnce), true, 0)?
+    s.pump(0)
+    let bytes = s.take_output()
+    assert s.take_result(ticket) is .None
+    s.wrote(bytes.len() - 1, 0)
+    assert s.take_result(ticket) is .None
+    s.wrote(1, 0)
+    assert done(mut s, ticket)
+}
+
+test "MQTT-4.3.2: QoS 1 is done when it is acknowledged" {
+    let s = connected() { _c => () }?
+    let ticket = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    let id = publish_id(sent(mut s)?)
+    hear(mut s, ack(.PubAck, id + 1))?
+    assert s.take_result(ticket) is .None
+    hear(mut s, ack(.PubAck, id))?
+    assert done(mut s, ticket) && s.unacknowledged() == 0
+}
+
+test "MQTT-4.3.3: QoS 2 takes two round trips" {
+    let s = connected() { _c => () }?
+    let ticket = s.publish("a", "1", at(.ExactlyOnce), true, 0)?
+    let id = publish_id(sent(mut s)?)
+    hear(mut s, ack(.PubRec, id))?
+    assert sent(mut s)? == [ack(.PubRel, id)] && s.take_result(ticket) is .None
+    // A repeated PUBREC gets the same answer.
+    hear(mut s, ack(.PubRec, id))?
+    assert sent(mut s)? == [ack(.PubRel, id)]
+    hear(mut s, ack(.PubComp, id))?
+    assert done(mut s, ticket) && sent(mut s)?.is_empty()
+}
+
+test "a refused message fails with the broker's reason, and its id is free again" {
+    let s = connected() { _c => () }?
+    for (qos, kind) in [(mqtt.QoS.AtLeastOnce, AckKind.PubAck), (.ExactlyOnce, .PubRec)] {
+        let ticket = s.publish("a", "1", at(qos), true, 0)?
+        let id = publish_id(sent(mut s)?)
+        hear(mut s, .Ack(Ack { kind, id, reason: .QuotaExceeded }))?
+        assert s.take_result(ticket) == .Some(.Err(.Refused { reason: .QuotaExceeded, message: "" }))
+        assert s.unacknowledged() == 0 && sent(mut s)?.is_empty()
+    }
+    // Nobody listening is not a failure.
+    let ticket = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    let id = publish_id(sent(mut s)?)
+    hear(mut s, .Ack(Ack { kind: .PubAck, id, reason: .NoMatchingSubscribers }))?
+    assert done(mut s, ticket)
+}
+
+test "acknowledgements that don't fit the exchange" {
+    let s = connected() { _c => () }?
+    // MQTT 5 answers with a reason. MQTT 3.1.1 has none, but the broker still needs an answer.
+    hear(mut s, ack(.PubRec, 9))?
+    hear(mut s, ack(.PubRel, 9))?
+    assert sent(mut s)? == [.Ack(Ack { kind: .PubRel, id: 9, reason: .PacketIdentifierNotFound }), .Ack(Ack { kind: .PubComp, id: 9, reason: .PacketIdentifierNotFound })]
+    hear(mut s, ack(.PubComp, 9))?
+    hear(mut s, ack(.PubAck, 9))?
+    assert sent(mut s)?.is_empty()
+    let _ = s.publish("a", "1", at(.ExactlyOnce), true, 0)?
+    let id = publish_id(sent(mut s)?)
+    assert (try hear(mut s, ack(.PubAck, id))) is .Err(.Protocol(_))
+}
+
+test "MQTT-3.3.4-9: no more unacknowledged messages than the broker takes" {
+    let s = connected({ _c => () }, ConnAck { receive_maximum: 2 })?
+    for _ in 0..4 { let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)? }
+    let first = sent(mut s)?
+    assert first.len() == 2
+    // QoS 0 doesn't count, but keeps its place in the line.
+    let _ = s.publish("z", "1", at(.AtMostOnce), false, 0)?
+    assert sent(mut s)?.is_empty()
+    let .Publish(p) = first[0] else { assert false; return }
+    hear(mut s, ack(.PubAck, p.id))?
+    assert sent(mut s)?.len() == 1
+    let .Publish(q) = first[1] else { assert false; return }
+    hear(mut s, ack(.PubAck, q.id))?
+    // The last QoS 1 message, and the QoS 0 message behind it.
+    assert sent(mut s)?.len() == 2
+}
+
+test "an MQTT 3.1.1 broker can't name a limit, so at most 100 messages are on their way" {
+    let s = connected() { c => c.version = .V3_1_1 }?
+    for _ in 0..150 { let _ = s.publish("a", "1", at(.ExactlyOnce), false, 0)? }
+    let first = sent(mut s)?
+    assert first.len() == 100
+    let .Publish(p) = first[0] else { assert false; return }
+    hear(mut s, ack(.PubRec, p.id))?
+    assert sent(mut s)? == [ack(.PubRel, p.id)]
+    hear(mut s, ack(.PubComp, p.id))?
+    assert sent(mut s)?.len() == 1
+}
+
+test "MQTT-2.2.1-3: ids are never 0 and never used twice at once" {
+    let s = connected() { c => c.send_queue = 50_000 }?
+    s.last_id = 65_530
+    let ids: std.Set<u16> = std.Set.new()
+    for _ in 0..20 {
+        let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)?
+        let id = publish_id(sent(mut s)?)
+        assert id != 0 && ids.insert(id)
+    }
+    s.last_id = 65_533
+    let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)?
+    assert !ids.contains(publish_id(sent(mut s)?))
+}
+
+test "MQTT-4.4.0-1 and 4.6.0-1: a kept session resends under the same ids, in order" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    let one = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    let two = s.publish("b", "2", at(.ExactlyOnce), true, 0)?
+    let three = s.publish("c", "3", at(.ExactlyOnce), true, 0)?
+    let before = sent(mut s)?
+    let ids: Vec<u16> = [if p is .Publish(m) { m.id } else { 0 } for p in before]
+    hear(mut s, ack(.PubRec, ids[1]))?
+    // The answer is lost with the connection.
+    reconnect(mut s, true)?
+    let again = sent(mut s)?
+    assert again.len() == 3
+    assert again[0] is .Publish(p) && p.id == ids[0] && p.message.duplicate && p.message.topic == "a"
+    // PUBREC was the promise to deliver it, so only PUBREL is repeated, never the message.
+    assert again[1] == ack(.PubRel, ids[1])
+    assert again[2] is .Publish(q) && q.id == ids[2] && q.message.duplicate && q.message.payload == std.bytes.of_str("3")
+    hear(mut s, ack(.PubAck, ids[0]))?
+    hear(mut s, ack(.PubComp, ids[1]))?
+    hear(mut s, ack(.PubRec, ids[2]))?
+    hear(mut s, ack(.PubComp, ids[2]))?
+    assert done(mut s, one) && done(mut s, two) && done(mut s, three)
+}
+
+test "EMQX answers a repeated QoS 2 message with `packet identifier in use`, which means it has it" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    let ticket = s.publish("a", "1", at(.ExactlyOnce), true, 0)?
+    let id = publish_id(sent(mut s)?)
+    reconnect(mut s, true)?
+    assert publish_id(sent(mut s)?) == id
+    hear(mut s, .Ack(Ack { kind: .PubRec, id, reason: .PacketIdentifierInUse }))?
+    assert sent(mut s)? == [ack(.PubRel, id)]
+    hear(mut s, ack(.PubComp, id))?
+    assert done(mut s, ticket)
+    // The first time, another message has the id, and the broker dropped this one.
+    let other = s.publish("a", "1", at(.ExactlyOnce), true, 0)?
+    let next = publish_id(sent(mut s)?)
+    hear(mut s, .Ack(Ack { kind: .PubRec, id: next, reason: .PacketIdentifierInUse }))?
+    assert s.take_result(other) is .Some(.Err(.Refused { reason: .PacketIdentifierInUse, .. }))
+}
+
+test "a kept session resends no more than the broker takes now" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    for _ in 0..3 { let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)? }
+    let _ = sent(mut s)?
+    s.connection_lost("gone")
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { session_present: true, receive_maximum: 2 }))?
+    let again = sent(mut s)?
+    assert again.len() == 2
+    let .Publish(p) = again[0] else { assert false; return }
+    hear(mut s, ack(.PubAck, p.id))?
+    assert sent(mut s)?.len() == 1
+}
+
+test "a lost session retries QoS 1 and leaves both stages of QoS 2 uncertain" {
+    let s = connected() { _c => () }?
+    let one = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    let two = s.publish("b", "2", at(.ExactlyOnce), true, 0)?
+    let three = s.publish("c", "3", at(.ExactlyOnce), true, 0)?
+    let before = sent(mut s)?
+    let .Publish(second) = before[1] else { assert false; return }
+    hear(mut s, ack(.PubRec, second.id))?
+    let later = s.publish("d", "4", at(.AtLeastOnce), true, 0)?
+    reconnect(mut s, false)?
+    for ticket in [two, three] {
+        let .Some(.Err(e)) = s.take_result(ticket) else { assert false; return }
+        assert e.is_outcome_unknown()
+    }
+    let again = sent(mut s)?
+    assert again.len() == 2
+    assert again[0] is .Publish(p) && !p.message.duplicate && p.message.topic == "a"
+    assert again[1] is .Publish(q) && q.message.topic == "d"
+    assert s.take_result(one) is .None && s.take_result(later) is .None
+}
+
+test "messages of a lost session keep their order" {
+    let s = connected() { _c => () }?
+    for topic in ["a", "b", "c"] { let _ = s.publish(topic, "1", at(.AtLeastOnce), false, 0)? }
+    let _ = sent(mut s)?
+    let _ = s.publish("d", "1", at(.AtLeastOnce), false, 0)?
+    reconnect(mut s, false)?
+    let topics = [if p is .Publish(m) { m.message.topic.clone() } else { "" } for p in sent(mut s)?]
+    assert topics == ["a", "b", "c", "d"]
+}
+
+test "MQTT-4.6.0-1: nothing new goes out before what has to be repeated" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    for topic in ["a", "b"] { let _ = s.publish(topic, "1", at(.AtLeastOnce), false, 0)? }
+    let first = sent(mut s)?
+    let _ = s.publish("new", "1", at(.AtMostOnce), false, 0)?
+    s.connection_lost("gone")
+    s.connect(0)
+    let _ = s.publish("newer", "1", at(.AtMostOnce), false, 0)?
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { session_present: true, receive_maximum: 1 }))?
+    let again = sent(mut s)?
+    assert again.len() == 1 && again[0] is .Publish(p) && p.message.topic == "a"
+    let .Publish(a) = first[0] else { assert false; return }
+    hear(mut s, ack(.PubAck, a.id))?
+    let rest = sent(mut s)?
+    assert rest.len() == 2 && rest[0] is .Publish(b) && b.message.topic == "b" && rest[1] is .Publish(n) && n.message.topic == "newer"
+}
+
+test "flushing waits for the network, and for acknowledgements" {
+    let s = connected() { _c => () }?
+    let _ = s.publish("a", "1", at(.AtMostOnce), false, 0)?
+    let zero = s.latest()
+    assert !s.is_flushed(zero)
+    let _ = sent(mut s)?
+    assert s.is_flushed(zero)
+    let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)?
+    let one = s.latest()
+    assert !s.is_flushed(one)
+    let id = publish_id(sent(mut s)?)
+    assert !s.is_flushed(one)
+    // Later messages don't matter.
+    let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)?
+    hear(mut s, ack(.PubAck, id))?
+    let _ = sent(mut s)?
+    assert s.is_flushed(one) && !s.is_flushed(s.latest())
+}
+
+test "subscribing twice to one filter replaces the first" {
+    let s = connected() { _c => () }?
+    for qos in [mqtt.QoS.AtMostOnce, .AtLeastOnce] {
+        let _ = s.subscribe([mqtt.Subscription { filter: "a", qos }])?
+        let all = sent(mut s)?
+        let .Subscribe(r) = all[0] else { assert false; return }
+        hear(mut s, .SubAck(SubAck { id: r.id, reasons: [mqtt.ReasonCode.from_value(qos.value())] }))?
+    }
+    reconnect(mut s, false)?
+    let again = sent(mut s)?
+    assert again.len() == 1 && again[0] is .Subscribe(p) && p.subscriptions[0].qos is .AtLeastOnce
+}
+
+test "subscriptions: the answer, and a refusal" {
+    let s = connected() { _c => () }?
+    let ticket = s.subscribe([mqtt.Subscription { filter: "a/#", qos: .ExactlyOnce }])?
+    let all = sent(mut s)?
+    let .Subscribe(r) = all[0] else { assert false; return }
+    hear(mut s, .SubAck(SubAck { id: r.id, reasons: [.GrantedQos1] }))?
+    assert s.take_result(ticket) == .Some(.Ok([.GrantedQos1]))
+    let bad = s.subscribe([mqtt.Subscription { filter: "b" }])?
+    let next = sent(mut s)?
+    let .Subscribe(q) = next[0] else { assert false; return }
+    // The number of answers must fit.
+    assert (try hear(mut s, .SubAck(SubAck { id: q.id, reasons: [.Success, .Success] }))) is .Err(.Protocol(_))
+    hear(mut s, .SubAck(SubAck { id: q.id, reasons: [.NotAuthorized], message: "no" }))?
+    assert s.take_result(bad) == .Some(.Ok([.NotAuthorized]))
+    // Only what the broker granted comes back after a lost session.
+    reconnect(mut s, false)?
+    let again = sent(mut s)?
+    assert again.len() == 1 && again[0] is .Subscribe(p) && p.subscriptions[0].filter == "a/#" && p.subscriptions[0].qos is .ExactlyOnce
+    reconnect(mut s, true)?
+    // The first answer never came, so the request is repeated even though the session is there.
+    assert sent(mut s)?.len() == 1
+}
+
+test "a kept session needs no new subscriptions, and an ended one is forgotten" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    for filter in ["a", "b"] {
+        let _ = s.subscribe([mqtt.Subscription { filter: filter.clone() }])?
+        let all = sent(mut s)?
+        let .Subscribe(r) = all[0] else { assert false; return }
+        hear(mut s, .SubAck(SubAck { id: r.id, reasons: [.Success] }))?
+    }
+    reconnect(mut s, true)?
+    assert sent(mut s)?.is_empty()
+    let ticket = s.unsubscribe(["a"])?
+    let all = sent(mut s)?
+    let .Unsubscribe(u) = all[0] else { assert false; return }
+    hear(mut s, .UnsubAck(SubAck { id: u.id, reasons: [.Success] }))?
+    assert done(mut s, ticket)
+    reconnect(mut s, false)?
+    let again = sent(mut s)?
+    assert again.len() == 1 && again[0] is .Subscribe(p) && p.subscriptions[0].filter == "b"
+}
+
+test "what the broker can't do is refused before it is sent" {
+    let s = connected({ _c => () }, ConnAck { maximum_qos: .AtLeastOnce, retain_available: false, maximum_packet_size: .Some(20), shared_available: false, wildcard_available: false, identifiers_available: false })?
+    assert (try s.publish("a", "1", at(.ExactlyOnce), true, 0)) is .Err(.Refused { reason: .QosNotSupported, .. })
+    assert (try s.publish("a", "1", mqtt.PublishOptions { retain: true }, true, 0)) is .Err(.Refused { reason: .RetainNotSupported, .. })
+    // 2 bytes of header, 3 of topic, 1 of properties and the payload.
+    let _ = s.publish("a", "x".repeat(14), at(.AtMostOnce), true, 0)?
+    assert (try s.publish("a", "x".repeat(15), at(.AtMostOnce), true, 0)) == .Err(.PacketTooLarge { size: 21, max: 20 })
+    let shared = mqtt.Subscription { filter: "$$share/g/a" }
+    assert (try s.subscribe([shared])) is .Err(.Refused { reason: .SharedSubscriptionsNotSupported, .. })
+    assert (try s.subscribe([mqtt.Subscription { filter: "a/+" }])) is .Err(.Refused { reason: .WildcardSubscriptionsNotSupported, .. })
+    let numbered = mqtt.Subscription { filter: "a", options: mqtt.SubscribeOptions { subscription_identifier: .Some(1) } }
+    assert (try s.subscribe([numbered])) is .Err(.Refused { reason: .SubscriptionIdentifiersNotSupported, .. })
+}
+
+test "a message that a new broker can't take fails, and doesn't block the rest" {
+    let s = started() { _c => () }
+    let big = s.publish("a", "x".repeat(100), at(.AtLeastOnce), true, 0)?
+    let small = s.publish("a", "x", at(.AtLeastOnce), true, 0)?
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { maximum_packet_size: .Some(50) }))?
+    assert sent(mut s)?.len() == 1
+    assert s.take_result(big) is .Some(.Err(.PacketTooLarge { .. })) && s.take_result(small) is .None
+}
+
+test "arguments MQTT doesn't allow" {
+    let s = connected() { _c => () }?
+    assert (try s.publish("a/#", "1", at(.AtMostOnce), true, 0)) is .Err(.Argument(_))
+    assert (try s.publish("a", "1", mqtt.PublishOptions { properties: mqtt.Properties { response_topic: .Some("+") } }, true, 0)) is .Err(.Argument(_))
+    assert (try s.publish("a", "1", mqtt.PublishOptions { properties: mqtt.Properties { subscription_identifiers: [1] } }, true, 0)) is .Err(.Argument(_))
+    assert (try s.subscribe([])) is .Err(.Argument(_)) && (try s.subscribe([mqtt.Subscription { filter: "a#" }])) is .Err(.Argument(_))
+    // MQTT-3.8.3-4: no_local makes no sense when somebody else may get the message.
+    let odd = mqtt.Subscription { filter: "$$share/g/a", options: mqtt.SubscribeOptions { no_local: true } }
+    assert (try s.subscribe([odd])) is .Err(.Argument(_))
+    let zero = mqtt.Subscription { filter: "a", options: mqtt.SubscribeOptions { subscription_identifier: .Some(0) } }
+    assert (try s.subscribe([zero])) is .Err(.Argument(_)) && (try s.unsubscribe([])) is .Err(.Argument(_))
+    let old = connected() { c => c.version = .V3_1_1 }?
+    assert (try old.publish("a", "1", mqtt.PublishOptions { properties: mqtt.Properties { content_type: .Some("t") } }, true, 0)) is .Err(.Argument(_))
+    assert (try old.subscribe([mqtt.Subscription { filter: "a", options: mqtt.SubscribeOptions { no_local: true } }])) is .Err(.Argument(_))
+}
+
+test "a full queue refuses more, until something is acknowledged" {
+    let s = connected() { c => c.send_queue = 2 }?
+    for _ in 0..2 { let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)? }
+    assert (try s.publish("a", "1", at(.AtLeastOnce), false, 0)) is .Err(.QueueFull)
+    let all = sent(mut s)?
+    assert (try s.publish("a", "1", at(.AtMostOnce), false, 0)) is .Err(.QueueFull)
+    let .Publish(p) = all[0] else { assert false; return }
+    hear(mut s, ack(.PubAck, p.id))?
+    let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)?
+}
+
+test "waiting senders go on once a quarter of the queue is free, not only when it is empty" {
+    let s = connected() { c => c.send_queue = 8 }?
+    for _ in 0..8 { let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)? }
+    let ids = [publish_id([p.clone()]) for p in sent(mut s)?]
+    assert !s.has_space()
+    hear(mut s, ack(.PubAck, ids[0]))?
+    // One free place would wake them for every single message.
+    assert s.has_room() && !s.has_space()
+    hear(mut s, ack(.PubAck, ids[1]))?
+    assert s.has_space()
+    // The smallest queue works too.
+    let one = connected() { c => c.send_queue = 1 }?
+    assert one.has_space()
+    let _ = one.publish("a", "1", at(.AtLeastOnce), false, 0)?
+    assert !one.has_space()
+}
+
+test "MQTT-4.3.2-4 and 4.3.3-8: messages are acknowledged when they are handed out" {
+    let s = connected() { _c => () }?
+    hear(mut s, message("a", .AtMostOnce, 0))?
+    hear(mut s, message("b", .AtLeastOnce, 1))?
+    hear(mut s, message("c", .ExactlyOnce, 2))?
+    assert sent(mut s)?.is_empty()
+    assert s.take_message() is .Some(a) && a.topic == "a" && a.delivery == 0 && sent(mut s)?.is_empty()
+    assert s.take_message() is .Some(b) && b.topic == "b" && sent(mut s)? == [ack(.PubAck, 1)]
+    assert s.take_message() is .Some(c) && c.topic == "c" && sent(mut s)? == [ack(.PubRec, 2)]
+    assert s.take_message() is .None
+    hear(mut s, ack(.PubRel, 2))?
+    assert sent(mut s)? == [ack(.PubComp, 2)]
+    // MQTT-4.3.3-12: after that, the id stands for a new message.
+    hear(mut s, message("d", .ExactlyOnce, 2))?
+    assert s.take_message() is .Some(d) && d.topic == "d"
+}
+
+test "MQTT-4.3.3-10: a QoS 2 message that comes twice is handed out once" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    hear(mut s, message("a", .ExactlyOnce, 5))?
+    // Resent while it still waits here, and again after the acknowledgement was lost.
+    reconnect(mut s, true)?
+    hear(mut s, resent("a", .ExactlyOnce, 5))?
+    assert s.take_message() is .Some(_) && sent(mut s)? == [ack(.PubRec, 5)]
+    reconnect(mut s, true)?
+    hear(mut s, resent("a", .ExactlyOnce, 5))?
+    assert s.take_message() is .None && sent(mut s)? == [ack(.PubRec, 5)]
+}
+
+test "a QoS 1 message that is resent before it was handed out isn't doubled" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    hear(mut s, message("a", .AtLeastOnce, 5))?
+    reconnect(mut s, true)?
+    hear(mut s, resent("a", .AtLeastOnce, 5))?
+    assert s.take_message() is .Some(_) && sent(mut s)? == [ack(.PubAck, 5)] && s.take_message() is .None
+}
+
+test "a QoS 1 message handed out while offline is acknowledged when it is resent" {
+    let s = connected() { c => c.session_expiry_interval = 60 }?
+    hear(mut s, message("a", .AtLeastOnce, 5))?
+    s.connection_lost("gone")
+    assert s.take_message() is .Some(_)
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { session_present: true }))?
+    hear(mut s, resent("a", .AtLeastOnce, 5))?
+    assert s.take_message() is .None && sent(mut s)? == [ack(.PubAck, 5)]
+    // Without the mark it is a new message under an old id.
+    hear(mut s, message("b", .AtLeastOnce, 5))?
+    assert s.take_message() is .Some(m) && m.topic == "b"
+}
+
+test "messages of a lost session are handed out, but no longer acknowledged" {
+    let s = connected() { _c => () }?
+    hear(mut s, message("old", .AtLeastOnce, 5))?
+    reconnect(mut s, false)?
+    hear(mut s, message("new", .AtLeastOnce, 5))?
+    assert s.take_message() is .Some(m) && m.topic == "old" && sent(mut s)?.is_empty()
+    assert s.take_message() is .Some(n) && n.topic == "new" && sent(mut s)? == [ack(.PubAck, 5)]
+}
+
+test "manual acknowledgements" {
+    let s = connected() { c => c.manual_acks = true }?
+    hear(mut s, message("a", .AtLeastOnce, 1))?
+    hear(mut s, message("b", .ExactlyOnce, 2))?
+    let .Some(a) = s.take_message() else { assert false; return }
+    let .Some(b) = s.take_message() else { assert false; return }
+    assert sent(mut s)?.is_empty()
+    s.acknowledge(b)
+    s.acknowledge(a)
+    assert sent(mut s)? == [ack(.PubRec, 2), ack(.PubAck, 1)]
+    s.acknowledge(a)
+    s.acknowledge(b)
+    s.acknowledge(mqtt.Message { topic: "x", payload: [] })
+    assert sent(mut s)?.is_empty()
+}
+
+test "MQTT-3.3.4-7: more unacknowledged messages than allowed end the connection" {
+    let s = connected() { c => c.receive_maximum = 2 }?
+    for id in 1u16..3 { hear(mut s, message("a", .AtLeastOnce, id))? }
+    let e = try hear(mut s, message("a", .AtLeastOnce, 3))
+    assert e is .Err(.Protocol(_)) && s.goodbye() is .ReceiveMaximumExceeded
+    // MQTT 3.1.1 can't tell the broker about the limit, so it can't be held to it.
+    let old = connected() { c => { c.receive_maximum = 2; c.version = .V3_1_1 } }?
+    for id in 1u16..3 { hear(mut old, message("a", .AtLeastOnce, id))? }
+    assert (try hear(mut old, message("a", .AtLeastOnce, 3))) is .Err(.QueueFull)
+    assert old.take_message() is .Some(_)
+    hear(mut old, message("a", .AtLeastOnce, 3))?
+}
+
+test "QoS 0 messages that nobody takes are dropped and counted" {
+    let s = connected() { c => c.receive_maximum = 2 }?
+    for _ in 0..5 { hear(mut s, message("a", .AtMostOnce, 0))? }
+    assert s.dropped == 3 && s.take_message() is .Some(_)
+    hear(mut s, message("b", .AtMostOnce, 0))?
+    assert s.dropped == 3
+}
+
+test "topic aliases from the broker" {
+    let s = connected() { c => c.topic_alias_maximum = 2 }?
+    let aliased = fn_alias("a/b", 2)
+    hear(mut s, aliased)?
+    hear(mut s, fn_alias("", 2))?
+    assert s.take_message() is .Some(_) && s.take_message() is .Some(m) && m.topic == "a/b"
+    assert (try hear(mut s, fn_alias("", 1))) is .Err(.Protocol(_)) && (try hear(mut s, fn_alias("c", 3))) is .Err(.Protocol(_))
+    assert s.goodbye() is .TopicAliasInvalid
+    // MQTT-3.3.2-7: they end with the connection.
+    reconnect(mut s, false)?
+    assert (try hear(mut s, fn_alias("", 2))) is .Err(.Protocol(_))
+}
+
+priv fn fn_alias(topic: str, topic_alias: u16) -> Packet { .Publish(Publish { topic_alias, message: mqtt.Message { topic: topic.clone(), payload: [] } }) }
+
+test "topic aliases to the broker" {
+    let s = connected({ c => c.auto_topic_alias = true }, ConnAck { topic_alias_maximum: 1 })?
+    for topic in ["a", "a", "b"] { let _ = s.publish(topic, "1", at(.AtLeastOnce), false, 0)? }
+    let all = sent(mut s)?
+    assert all[0] is .Publish(p) && p.topic_alias == 1 && p.message.topic == "a"
+    assert all[1] is .Publish(q) && q.topic_alias == 1 && q.message.topic == ""
+    assert all[2] is .Publish(r) && r.topic_alias == 0 && r.message.topic == "b"
+    // MQTT-3.3.2-7 again: what is resent needs its topic.
+    s.connection_lost("gone")
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { session_present: true, topic_alias_maximum: 1 }))?
+    let again = sent(mut s)?
+    assert again.len() == 3 && again[0] is .Publish(x) && x.topic_alias == 1 && x.message.topic == "a"
+    assert again[1] is .Publish(y) && y.topic_alias == 1 && y.message.topic == ""
+}
+
+test "MQTT-3.1.2-20: a quiet connection is pinged, and a dead one is given up" {
+    let s = connected() { c => c.keep_alive = 10 }?
+    s.check_time(9 * S)?
+    assert sent(mut s)?.is_empty()
+    s.check_time(10 * S)?
+    assert sent(mut s)? == [.PingReq]
+    s.check_time(14 * S)?
+    assert (try s.check_time(16 * S)) is .Err(.Network { .. })
+    let t = connected({ c => c.keep_alive = 10 }, ConnAck { server_keep_alive: .Some(3) })?
+    t.check_time(3 * S)?
+    assert sent(mut t)? == [.PingReq]
+    hear(mut t, .PingResp)?
+    t.check_time(5 * S)?
+    let never = connected() { c => c.keep_alive = 0 }?
+    never.check_time(1_000_000 * S)?
+    assert sent(mut never)?.is_empty() && never.next_timer() is .None
+}
+
+test "MQTT-3.3.2-6: time spent waiting here counts towards a message's expiry" {
+    let s = started() { _c => () }
+    let with_expiry = mqtt.PublishOptions { qos: .AtLeastOnce, properties: mqtt.Properties { message_expiry_interval: .Some(10) } }
+    let late = s.publish("a", "1", with_expiry, true, 0)?
+    let fresh = s.publish("b", "2", with_expiry, true, 8 * S)?
+    s.connect(12 * S)
+    let _ = s.take_output()
+    hear(mut s, .ConnAck(ConnAck {}))?
+    s.pump(12 * S)
+    let bytes = s.take_output()
+    let .Publish(p) = decode(bytes, .V5)? else { assert false; return }
+    assert p.message.topic == "b" && p.message.properties.message_expiry_interval == .Some(6)
+    assert s.take_result(late) is .Some(.Err(.Timeout { sent: false, .. })) && s.take_result(fresh) is .None
+}
+
+test "giving up on a message: it leaves the queue, unless it was sent" {
+    let s = started() { _c => () }
+    let ticket = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    assert !s.abandon(ticket)
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck {}))?
+    assert sent(mut s)?.is_empty()
+    let next = s.publish("a", "1", at(.AtLeastOnce), true, 0)?
+    let id = publish_id(sent(mut s)?)
+    assert s.abandon(next)
+    // It is still delivered, but nobody asks for the result.
+    hear(mut s, ack(.PubAck, id))?
+    assert s.take_result(next) is .None && s.unacknowledged() == 0
+}
+
+test "messages nobody waits for report their first failure once" {
+    let s = connected() { _c => () }?
+    for _ in 0..2 {
+        let _ = s.publish("a", "1", at(.AtLeastOnce), false, 0)?
+        let id = publish_id(sent(mut s)?)
+        hear(mut s, .Ack(Ack { kind: .PubAck, id, reason: .NotAuthorized }))?
+    }
+    assert s.take_failure() is .Some(.Refused { reason: .NotAuthorized, .. }) && s.take_failure() is .None
+}
+
+test "the broker says goodbye" {
+    let s = connected() { _c => () }?
+    let e = try hear(mut s, .Disconnect(Disconnect { reason: .SessionTakenOver }))
+    assert e is .Err(why) && why == .Disconnected { reason: .SessionTakenOver, message: "" }
+    let old = connected() { c => c.version = .V3_1_1 }?
+    assert (try hear(mut old, .Disconnect(Disconnect {}))) is .Err(.Protocol(_))
+}
+
+test "a broker's own client id is kept for the next connection" {
+    let s = started() { c => c.client_id = "" }
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { assigned_client_id: .Some("given") }))?
+    s.connection_lost("gone")
+    s.connect(0)
+    let all = sent(mut s)?
+    assert all[0] is .Connect(c) && c.client_id == "given"
+}
+
+test "flush reports interrupted QoS 0 writes once, even after reconnect" {
+    let s = connected() { _c => () }?
+    let _ = s.publish("a", "x", at(.AtMostOnce), false, 0)?
+    let _ = s.take_output()
+    reconnect(mut s, false)?
+    assert s.take_failure() is .Some(e) && e.is_outcome_unknown()
+    assert s.take_failure() is .None && s.is_flushed(s.latest())
+    let _ = s.publish("a", "x", at(.AtMostOnce), false, 0)?
+    let _ = sent(mut s)?
+    reconnect(mut s, false)?
+    assert s.take_failure() is .None
+}
+
+test "flush reports a lost session after PUBREC" {
+    let s = connected() { _c => () }?
+    let _ = s.publish("a", "1", at(.ExactlyOnce), false, 0)?
+    let id = publish_id(sent(mut s)?)
+    hear(mut s, ack(.PubRec, id))?
+    reconnect(mut s, false)?
+    assert sent(mut s)?.is_empty()
+    assert s.take_failure() is .Some(e) && e.is_outcome_unknown()
+}
+
+test "old receipt cannot settle a reused packet id" {
+    let s = connected() { c => c.manual_acks = true }?
+    hear(mut s, message("first", .AtLeastOnce, 1))?
+    let .Some(a) = s.take_message() else { assert false; return }
+    s.acknowledge(a)
+    assert sent(mut s)? == [ack(.PubAck, 1)]
+    hear(mut s, message("second", .AtLeastOnce, 1))?
+    s.acknowledge(a)
+    assert sent(mut s)?.is_empty()
+}
+
+test "receipts cannot cross clients" {
+    let s = connected() { c => c.manual_acks = true }?
+    let other = connected() { c => c.manual_acks = true }?
+    hear(mut s, message("first", .AtLeastOnce, 1))?
+    hear(mut other, message("second", .AtLeastOnce, 1))?
+    let .Some(a) = s.take_message() else { assert false; return }
+    other.acknowledge(a)
+    assert sent(mut other)?.is_empty()
+}
+
+test "manual PUBACK follows receipt order" {
+    let s = connected() { c => c.manual_acks = true }?
+    hear(mut s, message("a", .AtLeastOnce, 7))?
+    hear(mut s, message("a", .AtLeastOnce, 2))?
+    let .Some(a) = s.take_message() else { assert false; return }
+    let .Some(b) = s.take_message() else { assert false; return }
+    s.acknowledge(b)
+    s.acknowledge(a)
+    assert sent(mut s)? == [ack(.PubAck, 7), ack(.PubAck, 2)]
+}
+
+test "inbox stays bounded when sessions are lost" {
+    for version in [mqtt.Version.V5, .V3_1_1] {
+        let s = connected() { c => c.version = version; c.receive_maximum = 5 }?
+        for i in 1..6 { hear(mut s, message("old/$i", .AtLeastOnce, i.to_u16()))? }
+        for _ in 0..10 {
+            reconnect(mut s, false)?
+            assert (try hear(mut s, message("new", .AtLeastOnce, 1))) is .Err(.QueueFull)
+        }
+        for i in 1..6 { assert s.take_message() is .Some(m) && m.topic == "old/$i" }
+        assert !s.has_message()
+    }
+}
+
+test "manual PUBREC waits for earlier QoS 2 messages across reconnects" {
+    let s = connected() { c => c.manual_acks = true }?
+    hear(mut s, message("a", .ExactlyOnce, 9))?
+    hear(mut s, message("b", .ExactlyOnce, 3))?
+    let .Some(a) = s.take_message() else { assert false; return }
+    let .Some(b) = s.take_message() else { assert false; return }
+    s.acknowledge(b)
+    assert sent(mut s)?.is_empty()
+    reconnect(mut s, true)?
+    hear(mut s, resent("a", .ExactlyOnce, 9))?
+    hear(mut s, resent("b", .ExactlyOnce, 3))?
+    s.acknowledge(a)
+    assert sent(mut s)? == [ack(.PubRec, 9), ack(.PubRec, 3)]
+}
+
+test "an unsubscribe or replacement takes precedence over a lost session's grants" {
+    for cancel in [true, false] {
+        let s = connected() { _c => () }?
+        let _ = s.subscribe([mqtt.Subscription { filter: "a" }])?
+        let first = sent(mut s)?
+        let .Subscribe(r) = first[0] else { assert false; return }
+        hear(mut s, .SubAck(SubAck { id: r.id, reasons: [.Success] }))?
+        let ticket = if cancel { s.unsubscribe(["a"])? } else { s.subscribe([mqtt.Subscription { filter: "a", qos: .AtLeastOnce }])? }
+        let _ = sent(mut s)?
+        reconnect(mut s, false)?
+        let replay = sent(mut s)?
+        assert replay.len() == 1
+        if cancel {
+            let .Unsubscribe(u) = replay[0] else { assert false; return }
+            hear(mut s, .UnsubAck(SubAck { id: u.id, reasons: [.Success] }))?
+        } else {
+            let .Subscribe(q) = replay[0] else { assert false; return }
+            assert q.subscriptions[0].qos is .AtLeastOnce
+            hear(mut s, .SubAck(SubAck { id: q.id, reasons: [.GrantedQos1] }))?
+        }
+        assert done(mut s, ticket)
+        for _ in 0..10 {
+            reconnect(mut s, false)?
+            assert sent(mut s)?.len() == (if cancel { 0 } else { 1 })
+        }
+    }
+}
+
+test "the final encoded packet must fit the negotiated maximum" {
+    let s = connected({ c => c.auto_topic_alias = true }, ConnAck { topic_alias_maximum: 1, maximum_packet_size: .Some(20) })?
+    let _ = s.publish("a", "x".repeat(14), at(.AtMostOnce), true, 0)?
+    let bytes = s.take_output()
+    assert bytes.len() == 20 && decode(bytes, .V5)? is .Publish(p) && p.topic_alias == 0
+    let _ = s.publish("a", "x", at(.AtMostOnce), true, 0)?
+    assert decode(s.take_output(), .V5)? is .Publish(q) && q.topic_alias == 1 && q.message.topic == "a"
+    let _ = s.publish("a", "x".repeat(14), at(.AtMostOnce), true, 0)?
+    assert s.take_output().len() == 20
+    let numbered = mqtt.Subscription { filter: "x".repeat(10), options: mqtt.SubscribeOptions { subscription_identifier: .Some(128) } }
+    assert (try s.subscribe([numbered])) is .Err(.PacketTooLarge { size: 21, max: 20 })
+    assert (try s.unsubscribe(["x".repeat(14)])) is .Err(.PacketTooLarge { size: 21, max: 20 })
+    assert sent(mut s)?.is_empty()
+    let _ = s.unsubscribe(["x".repeat(13)])?
+    s.pump(0)
+    assert s.take_output().len() == 20
+}
+
+test "replay checks the new connection's packet maximum" {
+    let s = connected() { _c => () }?
+    let sub = s.subscribe([mqtt.Subscription { filter: "x".repeat(30) }])?
+    let pub_ticket = s.publish("a", "x".repeat(30), at(.AtLeastOnce), true, 0)?
+    let _ = sent(mut s)?
+    s.connection_lost("gone")
+    s.connect(0)
+    let _ = sent(mut s)?
+    hear(mut s, .ConnAck(ConnAck { maximum_packet_size: .Some(20), session_present: true }))?
+    assert sent(mut s)?.is_empty()
+    assert s.take_result(sub) is .Some(.Err(.PacketTooLarge { .. }))
+    assert s.take_result(pub_ticket) is .Some(.Err(e)) && e.is_outcome_unknown()
+}
+
+test "a flush waits only for its own write boundaries" {
+    let s = connected() { _c => () }?
+    let _ = s.publish("a", "first", at(.AtMostOnce), false, 0)?
+    let first = s.latest()
+    let bytes = s.take_output()
+    let later = s.publish("a", "later", at(.AtMostOnce), true, 0)?
+    assert s.abandon(later)
+    assert !s.is_flushed(first)
+    s.wrote(bytes.len(), 0)
+    assert s.is_flushed(first) && !s.is_flushed(s.latest())
+    reconnect(mut s, false)?
+    assert s.take_failure() is .Some(e) && e.is_outcome_unknown()
+}
+
+test "overlapping changes keep their order even if a caller times out during reconnect" {
+    let s = connected() { _c => () }?
+    let _ = s.subscribe([mqtt.Subscription { filter: "a" }])?
+    let _ = s.subscribe([mqtt.Subscription { filter: "b" }])?
+    let cancel = s.unsubscribe(["a"])?
+    let sent_first = sent(mut s)?
+    assert sent_first.len() == 2
+    for p in sent_first {
+        let .Subscribe(r) = p else { assert false; return }
+        hear(mut s, .SubAck(SubAck { id: r.id, reasons: [.Success] }))?
+    }
+    let sent_next = sent(mut s)?
+    assert sent_next.len() == 1 && sent_next[0] is .Unsubscribe(_)
+    s.connection_lost("gone")
+    assert s.abandon(cancel)
+    reconnect(mut s, false)?
+    let replay = sent(mut s)?
+    assert replay.len() == 2 && replay[0] is .Unsubscribe(_) && replay[1] is .Subscribe(r) && r.subscriptions[0].filter == "b"
+}

@@ -1,0 +1,851 @@
+/// MQTT's packets: bytes in, bytes out. Reads and writes every packet of both sides, because a
+/// [[mqtt.Fake]] speaks the broker's.
+namespace mqtt.internal
+
+/// The largest packet the format can describe.
+pub const MAX_PACKET_SIZE: u64 = 268_435_460
+/// The first byte of a broker's first packet.
+pub const CONNACK: u8 = 0x20
+/// User properties kept per packet. Without a limit, a small packet could take a lot of memory.
+priv const MAX_USER_PROPERTIES: u64 = 1_024
+
+@derive(Eq, Show)
+pub enum Packet {
+    Connect(Connect),
+    ConnAck(ConnAck),
+    Publish(Publish),
+    Ack(Ack),
+    Subscribe(Subscribe),
+    SubAck(SubAck),
+    Unsubscribe(Unsubscribe),
+    UnsubAck(SubAck),
+    PingReq,
+    PingResp,
+    Disconnect(Disconnect),
+}
+
+@derive(Eq)
+pub struct Connect {
+    pub client_id: str,
+    pub clean_start: bool = true,
+    pub keep_alive: u16 = 0,
+    pub username: Option<str> = .None,
+    pub password: Option<Vec<u8>> = .None,
+    pub will: Option<mqtt.Will> = .None,
+    pub session_expiry_interval: u32 = 0,
+    pub receive_maximum: u16 = 65_535,
+    pub maximum_packet_size: Option<u32> = .None,
+    pub topic_alias_maximum: u16 = 0,
+    pub user_properties: Vec<mqtt.UserProperty> = [],
+}
+
+/// Hides the login.
+impl std.Show for Connect {
+    fn show(c: Self, mut out: str) { out.push("Connect { client_id: \"${c.client_id}\" }") }
+}
+
+@derive(Eq, Show)
+pub struct ConnAck {
+    pub session_present: bool = false,
+    pub reason: mqtt.ReasonCode = .Success,
+    pub session_expiry_interval: Option<u32> = .None,
+    pub receive_maximum: u16 = 65_535,
+    pub maximum_qos: mqtt.QoS = .ExactlyOnce,
+    pub retain_available: bool = true,
+    pub maximum_packet_size: Option<u32> = .None,
+    pub assigned_client_id: Option<str> = .None,
+    pub topic_alias_maximum: u16 = 0,
+    pub message: str = "",
+    pub wildcard_available: bool = true,
+    pub identifiers_available: bool = true,
+    pub shared_available: bool = true,
+    pub server_keep_alive: Option<u16> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Publish {
+    /// 0 for QoS 0.
+    pub id: u16 = 0,
+    /// 0 for none.
+    pub topic_alias: u16 = 0,
+    pub message: mqtt.Message,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AckKind { PubAck, PubRec, PubRel, PubComp }
+
+@derive(Eq, Show)
+pub struct Ack {
+    pub kind: AckKind,
+    pub id: u16,
+    pub reason: mqtt.ReasonCode = .Success,
+    pub message: str = "",
+}
+
+@derive(Eq, Show)
+pub struct Subscribe {
+    pub id: u16,
+    /// Those of one packet share a subscription identifier.
+    pub subscriptions: Vec<mqtt.Subscription>,
+}
+
+@derive(Eq, Show)
+pub struct SubAck {
+    pub id: u16,
+    /// One for each filter. MQTT 3.1.1 has none for unsubscribing.
+    pub reasons: Vec<mqtt.ReasonCode>,
+    pub message: str = "",
+}
+
+@derive(Eq, Show)
+pub struct Unsubscribe {
+    pub id: u16,
+    pub filters: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct Disconnect {
+    pub reason: mqtt.ReasonCode = .Success,
+    pub message: str = "",
+}
+
+// ---- Reading ----
+
+/// Where a packet ends.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub header_len: u64,
+    /// The whole packet, header included.
+    pub length: u64,
+}
+
+/// The length of the packet at the start of `bytes`, or `.None` if that hasn't arrived yet.
+/// Refuses packets over `max` before their bytes are read.
+pub fn next_frame(bytes: [u8], max: u64) -> Option<Frame> fails { mqtt.Error } {
+    let length: u64 = 0
+    for i in 1u64..5 {
+        if i >= bytes.len() { return .None }
+        let b = bytes[i]
+        length |= (b & 0x7f).to_u64() << (7 * (i - 1))
+        if b < 0x80 {
+            if b == 0 && i > 1 { fail .Protocol("a length uses more bytes than it needs") }
+            let whole = i + 1 + length
+            if whole > max { fail .Protocol("a packet of $whole bytes is over the limit of $max (max_packet_size)") }
+            return .Some(Frame { header_len: i + 1, length: whole })
+        }
+    }
+    fail .Protocol("a length has more than four bytes")
+}
+
+/// Reads one whole packet.
+pub fn decode(bytes: [u8], version: mqtt.Version) -> Packet from {} fails { mqtt.Error } {
+    let .Some(frame) = next_frame(bytes, MAX_PACKET_SIZE)? else { fail cut_short() }
+    if frame.length != bytes.len() { fail cut_short() }
+    let v5 = version is .V5
+    let r = std.bytes.Reader.new(bytes[frame.header_len..])
+    let flags = bytes[0] & 0x0f
+    let kind = bytes[0] >> 4
+    if kind != 3 && flags != (if kind == 6 || kind == 8 || kind == 10 { 2 } else { 0 }) { fail .Protocol("reserved bits are set") }
+    let packet: Packet = match kind {
+        1 => .Connect(read_connect(mut r, v5)?),
+        2 => .ConnAck(read_connack(mut r, v5)?),
+        3 => .Publish(read_publish(mut r, flags, v5)?),
+        4 => .Ack(read_ack(mut r, .PubAck, v5)?),
+        5 => .Ack(read_ack(mut r, .PubRec, v5)?),
+        6 => .Ack(read_ack(mut r, .PubRel, v5)?),
+        7 => .Ack(read_ack(mut r, .PubComp, v5)?),
+        8 => .Subscribe(read_subscribe(mut r, v5)?),
+        9 => .SubAck(read_suback(mut r, v5)?),
+        10 => .Unsubscribe(read_unsubscribe(mut r, v5)?),
+        11 => .UnsubAck(read_unsuback(mut r, v5)?),
+        12 => .PingReq,
+        13 => .PingResp,
+        14 => .Disconnect(read_disconnect(mut r, v5)?),
+        15 if v5 => fail .Protocol("it wants an authentication exchange, which this package doesn't support"),
+        _ => fail .Protocol("packet type $kind doesn't exist"),
+    }
+    if !r.is_empty() { fail .Protocol("a packet has bytes left over") }
+    packet
+}
+
+priv fn cut_short() -> mqtt.Error { .Protocol("a packet is cut short") }
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { mqtt.Error } { r.u8() ?? fail cut_short() }
+
+priv fn get_u16(mut r: std.bytes.Reader) -> u16 fails { mqtt.Error } { r.u16_be() ?? fail cut_short() }
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { mqtt.Error } { r.u32_be() ?? fail cut_short() }
+
+priv fn get_id(mut r: std.bytes.Reader) -> u16 fails { mqtt.Error } {
+    let id = get_u16(mut r)?
+    if id == 0 { fail .Protocol("a packet identifier is 0") }
+    id
+}
+
+priv fn get_flag(mut r: std.bytes.Reader) -> bool fails { mqtt.Error } {
+    let b = get_u8(mut r)?
+    if b > 1 { fail .Protocol("a property that is 0 or 1 is $b") }
+    b == 1
+}
+
+priv fn get_varint(mut r: std.bytes.Reader) -> u64 fails { mqtt.Error } {
+    let out: u64 = 0
+    for i in 0u64..4 {
+        let b = get_u8(mut r)?
+        out |= (b & 0x7f).to_u64() << (7 * i)
+        if b < 0x80 {
+            if b == 0 && i > 0 { fail .Protocol("a length uses more bytes than it needs") }
+            return out
+        }
+    }
+    fail .Protocol("a length has more than four bytes")
+}
+
+priv fn get_bytes(mut r: std.bytes.Reader) -> Vec<u8> from {} fails { mqtt.Error } {
+    let n = get_u16(mut r)?.to_u64()
+    let .Some(bytes) = r.take(n) else { fail cut_short() }
+    bytes.to_vec()
+}
+
+priv fn get_text(mut r: std.bytes.Reader) -> str from {} fails { mqtt.Error } {
+    let n = get_u16(mut r)?.to_u64()
+    let .Some(bytes) = r.take(n) else { fail cut_short() }
+    if std.bytes.find_byte(bytes, 0, n, 0) < n { fail .Protocol("a text has a null character") }
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .Protocol("a text isn't valid UTF-8") }
+}
+
+/// The properties of one packet, read one after the other.
+@derive(Copy)
+priv struct PropertyReader {
+    priv r: std.bytes.Reader,
+    /// One bit for each identifier that came up. Only user properties and, in a PUBLISH,
+    /// subscription identifiers may repeat.
+    priv seen: u64,
+}
+
+/// Splits the properties off the front of `r`.
+priv fn properties(mut r: std.bytes.Reader) -> PropertyReader from { r } fails { mqtt.Error } {
+    let n = get_varint(mut r)?
+    let .Some(bytes) = r.take(n) else { fail cut_short() }
+    PropertyReader { r: std.bytes.Reader.new(bytes), seen: 0 }
+}
+
+/// The next identifier, or `.None` at the end.
+priv fn PropertyReader.next(mut p: PropertyReader, repeatable: u8 = USER_PROPERTY) -> Option<u8> fails { mqtt.Error } {
+    let .Some(id) = p.r.u8() else { return .None }
+    if id > 0x2a { fail .Protocol("property $id doesn't exist") }
+    let bit = 1u64 << id.to_u64()
+    if (p.seen & bit) != 0 && id != USER_PROPERTY && id != repeatable { fail .Protocol("property $id is there twice") }
+    p.seen |= bit
+    .Some(id)
+}
+
+priv fn misplaced(id: u8) -> mqtt.Error { .Protocol("property $id doesn't belong in this packet") }
+
+priv const PAYLOAD_FORMAT: u8 = 0x01
+priv const MESSAGE_EXPIRY: u8 = 0x02
+priv const CONTENT_TYPE: u8 = 0x03
+priv const RESPONSE_TOPIC: u8 = 0x08
+priv const CORRELATION_DATA: u8 = 0x09
+priv const SUBSCRIPTION_IDENTIFIER: u8 = 0x0b
+priv const SESSION_EXPIRY: u8 = 0x11
+priv const ASSIGNED_CLIENT_ID: u8 = 0x12
+priv const SERVER_KEEP_ALIVE: u8 = 0x13
+priv const AUTH_METHOD: u8 = 0x15
+priv const AUTH_DATA: u8 = 0x16
+priv const REQUEST_PROBLEM: u8 = 0x17
+priv const WILL_DELAY: u8 = 0x18
+priv const REQUEST_RESPONSE: u8 = 0x19
+priv const RESPONSE_INFORMATION: u8 = 0x1a
+priv const SERVER_REFERENCE: u8 = 0x1c
+priv const REASON_STRING: u8 = 0x1f
+priv const RECEIVE_MAXIMUM: u8 = 0x21
+priv const TOPIC_ALIAS_MAXIMUM: u8 = 0x22
+priv const TOPIC_ALIAS: u8 = 0x23
+priv const MAXIMUM_QOS: u8 = 0x24
+priv const RETAIN_AVAILABLE: u8 = 0x25
+priv const USER_PROPERTY: u8 = 0x26
+priv const MAXIMUM_PACKET_SIZE: u8 = 0x27
+priv const WILDCARD_AVAILABLE: u8 = 0x28
+priv const IDENTIFIERS_AVAILABLE: u8 = 0x29
+priv const SHARED_AVAILABLE: u8 = 0x2a
+
+priv fn read_user_property(mut r: std.bytes.Reader, mut out: Vec<mqtt.UserProperty>) fails { mqtt.Error } {
+    let name = get_text(mut r)?
+    let value = get_text(mut r)?
+    if out.len() < MAX_USER_PROPERTIES { out.push(mqtt.UserProperty { name, value }) }
+}
+
+/// The properties a message and a will have in common. False if `id` isn't one of them.
+priv fn read_message_property(id: u8, mut r: std.bytes.Reader, mut out: mqtt.Properties) -> bool fails { mqtt.Error } {
+    match id {
+        PAYLOAD_FORMAT => out.payload_format_indicator = get_flag(mut r)?,
+        MESSAGE_EXPIRY => out.message_expiry_interval = .Some(get_u32(mut r)?),
+        CONTENT_TYPE => out.content_type = .Some(get_text(mut r)?),
+        RESPONSE_TOPIC => {
+            let topic = get_text(mut r)?
+            if !is_plain_topic(topic) { fail .Protocol("a response topic has a wildcard") }
+            out.response_topic = .Some(topic)
+        },
+        CORRELATION_DATA => out.correlation_data = .Some(get_bytes(mut r)?),
+        USER_PROPERTY => read_user_property(mut r, mut out.user_properties)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn is_plain_topic(topic: str) -> bool {
+    let bytes: [u8] = topic
+    std.bytes.find_byte2(bytes, 0, bytes.len(), '+', '#') == bytes.len()
+}
+
+priv fn read_publish(mut r: std.bytes.Reader, flags: u8, v5: bool) -> Publish from {} fails { mqtt.Error } {
+    let .Some(qos) = mqtt.QoS.from_value((flags >> 1) & 3) else { fail .Protocol("QoS 3 doesn't exist") }
+    let duplicate = (flags & 8) != 0
+    if duplicate && qos is .AtMostOnce { fail .Protocol("a QoS 0 message is marked as a duplicate") }
+    let topic = get_text(mut r)?
+    if !is_plain_topic(topic) { fail .Protocol("a topic has a wildcard") }
+    let id: u16 = if qos is .AtMostOnce { 0 } else { get_id(mut r)? }
+    let topic_alias: u16 = 0
+    let properties_of = mqtt.Properties {}
+    if v5 {
+        let p = properties(mut r)?
+        while p.next(SUBSCRIPTION_IDENTIFIER)? is .Some(key) {
+            match key {
+                TOPIC_ALIAS => {
+                    topic_alias = get_u16(mut p.r)?
+                    if topic_alias == 0 { fail .Protocol("a topic alias is 0") }
+                },
+                SUBSCRIPTION_IDENTIFIER => {
+                    let n = get_varint(mut p.r)?
+                    if n == 0 { fail .Protocol("a subscription identifier is 0") }
+                    if properties_of.subscription_identifiers.len() < MAX_USER_PROPERTIES { properties_of.subscription_identifiers.push(n.to_u32()) }
+                },
+                _ => if !read_message_property(key, mut p.r, mut properties_of)? { fail misplaced(key) },
+            }
+        }
+    }
+    if topic.is_empty() && topic_alias == 0 { fail .Protocol("a message has no topic") }
+    let payload = (r.take(r.remaining()) ?? fail cut_short()).to_vec()
+    Publish { id, topic_alias, message: mqtt.Message { topic, payload, qos, retain: (flags & 1) != 0, duplicate, properties: properties_of } }
+}
+
+/// Reads a reason string and user properties, which most answers may have.
+priv fn read_reason_string(mut r: std.bytes.Reader, from_disconnect: bool = false) -> str from {} fails { mqtt.Error } {
+    let message = ""
+    let ignored: Vec<mqtt.UserProperty> = []
+    let p = properties(mut r)?
+    while p.next()? is .Some(key) {
+        match key {
+            REASON_STRING => message = get_text(mut p.r)?,
+            USER_PROPERTY => {
+                ignored.clear()
+                read_user_property(mut p.r, mut ignored)?
+            },
+            SESSION_EXPIRY if from_disconnect => { let _ = get_u32(mut p.r)? },
+            SERVER_REFERENCE if from_disconnect => { let _ = get_text(mut p.r)? },
+            _ => fail misplaced(key),
+        }
+    }
+    message
+}
+
+priv fn read_ack(mut r: std.bytes.Reader, kind: AckKind, v5: bool) -> Ack from {} fails { mqtt.Error } {
+    let a = Ack { kind, id: get_id(mut r)? }
+    if v5 && !r.is_empty() { a.reason = mqtt.ReasonCode.from_value(get_u8(mut r)?) }
+    if v5 && !r.is_empty() { a.message = read_reason_string(mut r)? }
+    a
+}
+
+priv fn read_suback(mut r: std.bytes.Reader, v5: bool) -> SubAck from {} fails { mqtt.Error } {
+    let a = SubAck { id: get_id(mut r)?, reasons: [] }
+    if v5 { a.message = read_reason_string(mut r)? }
+    while r.u8() is .Some(code) {
+        if (code > 2 && code < 0x80) || (!v5 && code > 0x80) { fail .Protocol("a subscription was answered with code $code") }
+        a.reasons.push(mqtt.ReasonCode.from_value(code))
+    }
+    if a.reasons.is_empty() { fail cut_short() }
+    a
+}
+
+priv fn read_unsuback(mut r: std.bytes.Reader, v5: bool) -> SubAck from {} fails { mqtt.Error } {
+    let a = SubAck { id: get_id(mut r)?, reasons: [] }
+    if !v5 { return a }
+    a.message = read_reason_string(mut r)?
+    while r.u8() is .Some(code) { a.reasons.push(mqtt.ReasonCode.from_value(code)) }
+    if a.reasons.is_empty() { fail cut_short() }
+    a
+}
+
+priv fn read_disconnect(mut r: std.bytes.Reader, v5: bool) -> Disconnect from {} fails { mqtt.Error } {
+    let d = Disconnect {}
+    if v5 && !r.is_empty() { d.reason = mqtt.ReasonCode.from_value(get_u8(mut r)?) }
+    if v5 && !r.is_empty() { d.message = read_reason_string(mut r, true)? }
+    d
+}
+
+priv fn read_connack(mut r: std.bytes.Reader, v5: bool) -> ConnAck from {} fails { mqtt.Error } {
+    let flags = get_u8(mut r)?
+    if flags > 1 { fail .Protocol("reserved bits are set") }
+    let code = get_u8(mut r)?
+    let a = ConnAck { session_present: flags == 1, reason: if v5 { mqtt.ReasonCode.from_value(code) } else { from_return_code(code)? } }
+    if !v5 { return a }
+    let ignored: Vec<mqtt.UserProperty> = []
+    let p = properties(mut r)?
+    while p.next()? is .Some(key) {
+        match key {
+            SESSION_EXPIRY => a.session_expiry_interval = .Some(get_u32(mut p.r)?),
+            RECEIVE_MAXIMUM => {
+                a.receive_maximum = get_u16(mut p.r)?
+                if a.receive_maximum == 0 { fail .Protocol("the receive maximum is 0") }
+            },
+            MAXIMUM_QOS => a.maximum_qos = if get_flag(mut p.r)? { .AtLeastOnce } else { .AtMostOnce },
+            RETAIN_AVAILABLE => a.retain_available = get_flag(mut p.r)?,
+            MAXIMUM_PACKET_SIZE => {
+                let n = get_u32(mut p.r)?
+                if n == 0 { fail .Protocol("the maximum packet size is 0") }
+                a.maximum_packet_size = .Some(n)
+            },
+            ASSIGNED_CLIENT_ID => a.assigned_client_id = .Some(get_text(mut p.r)?),
+            TOPIC_ALIAS_MAXIMUM => a.topic_alias_maximum = get_u16(mut p.r)?,
+            REASON_STRING => a.message = get_text(mut p.r)?,
+            WILDCARD_AVAILABLE => a.wildcard_available = get_flag(mut p.r)?,
+            IDENTIFIERS_AVAILABLE => a.identifiers_available = get_flag(mut p.r)?,
+            SHARED_AVAILABLE => a.shared_available = get_flag(mut p.r)?,
+            SERVER_KEEP_ALIVE => a.server_keep_alive = .Some(get_u16(mut p.r)?),
+            RESPONSE_INFORMATION | SERVER_REFERENCE | AUTH_METHOD => { let _ = get_text(mut p.r)? },
+            AUTH_DATA => { let _ = get_bytes(mut p.r)? },
+            USER_PROPERTY => {
+                ignored.clear()
+                read_user_property(mut p.r, mut ignored)?
+            },
+            _ => fail misplaced(key),
+        }
+    }
+    a
+}
+
+/// MQTT 3.1.1's codes for a refused connection.
+priv fn from_return_code(code: u8) -> mqtt.ReasonCode fails { mqtt.Error } {
+    match code {
+        0 => .Success,
+        1 => .UnsupportedProtocolVersion,
+        2 => .ClientIdentifierNotValid,
+        3 => .ServerUnavailable,
+        4 => .BadUserNameOrPassword,
+        5 => .NotAuthorized,
+        _ => fail .Protocol("return code $code doesn't exist"),
+    }
+}
+
+priv fn to_return_code(reason: mqtt.ReasonCode) -> u8 {
+    match reason {
+        .Success => 0,
+        .UnsupportedProtocolVersion => 1,
+        .ClientIdentifierNotValid => 2,
+        .BadUserNameOrPassword => 4,
+        .NotAuthorized | .Banned => 5,
+        _ => 3,
+    }
+}
+
+priv fn read_connect(mut r: std.bytes.Reader, v5: bool) -> Connect from {} fails { mqtt.Error } {
+    if get_text(mut r)? != "MQTT" || get_u8(mut r)? != (if v5 { 5 } else { 4 }) { fail .Protocol("the protocol name or version is wrong") }
+    let flags = get_u8(mut r)?
+    let has_will = (flags & 4) != 0
+    if (flags & 1) != 0 || (!has_will && (flags & 0x38) != 0) || (!v5 && (flags & 0xc0) == 0x40) { fail .Protocol("reserved bits are set") }
+    let .Some(will_qos) = mqtt.QoS.from_value((flags >> 3) & 3) else { fail .Protocol("QoS 3 doesn't exist") }
+    let c = Connect { client_id: "", clean_start: (flags & 2) != 0, keep_alive: get_u16(mut r)? }
+    if v5 {
+        let p = properties(mut r)?
+        while p.next()? is .Some(key) {
+            match key {
+                SESSION_EXPIRY => c.session_expiry_interval = get_u32(mut p.r)?,
+                RECEIVE_MAXIMUM => {
+                    c.receive_maximum = get_u16(mut p.r)?
+                    if c.receive_maximum == 0 { fail .Protocol("the receive maximum is 0") }
+                },
+                MAXIMUM_PACKET_SIZE => {
+                    let n = get_u32(mut p.r)?
+                    if n == 0 { fail .Protocol("the maximum packet size is 0") }
+                    c.maximum_packet_size = .Some(n)
+                },
+                TOPIC_ALIAS_MAXIMUM => c.topic_alias_maximum = get_u16(mut p.r)?,
+                REQUEST_PROBLEM | REQUEST_RESPONSE => { let _ = get_flag(mut p.r)? },
+                USER_PROPERTY => read_user_property(mut p.r, mut c.user_properties)?,
+                AUTH_METHOD => { let _ = get_text(mut p.r)? },
+                AUTH_DATA => { let _ = get_bytes(mut p.r)? },
+                _ => fail misplaced(key),
+            }
+        }
+    }
+    c.client_id = get_text(mut r)?
+    if has_will {
+        let will = mqtt.Will { topic: "", payload: [], qos: will_qos, retain: (flags & 0x20) != 0 }
+        if v5 {
+            let p = properties(mut r)?
+            while p.next()? is .Some(key) {
+                if key == WILL_DELAY { will.delay_interval = get_u32(mut p.r)? }
+                else if !read_message_property(key, mut p.r, mut will.properties)? { fail misplaced(key) }
+            }
+        }
+        will.topic = get_text(mut r)?
+        will.payload = get_bytes(mut r)?
+        c.will = .Some(will)
+    }
+    if (flags & 0x80) != 0 { c.username = .Some(get_text(mut r)?) }
+    if (flags & 0x40) != 0 { c.password = .Some(get_bytes(mut r)?) }
+    c
+}
+
+priv fn read_subscribe(mut r: std.bytes.Reader, v5: bool) -> Subscribe from {} fails { mqtt.Error } {
+    let id = get_id(mut r)?
+    let identifier: Option<u32> = .None
+    if v5 {
+        let ignored: Vec<mqtt.UserProperty> = []
+        let p = properties(mut r)?
+        while p.next()? is .Some(key) {
+            match key {
+                SUBSCRIPTION_IDENTIFIER => {
+                    let n = get_varint(mut p.r)?
+                    if n == 0 { fail .Protocol("a subscription identifier is 0") }
+                    identifier = .Some(n.to_u32())
+                },
+                USER_PROPERTY => read_user_property(mut p.r, mut ignored)?,
+                _ => fail misplaced(key),
+            }
+        }
+    }
+    let subscriptions: Vec<mqtt.Subscription> = []
+    while !r.is_empty() {
+        let filter = get_text(mut r)?
+        let b = get_u8(mut r)?
+        let .Some(qos) = mqtt.QoS.from_value(b & 3) else { fail .Protocol("QoS 3 doesn't exist") }
+        if b > (if v5 { 0x3f } else { 3 }) { fail .Protocol("reserved bits are set") }
+        let retain_handling: mqtt.RetainHandling = match b >> 4 {
+            0 => .SendOnSubscribe,
+            1 => .SendOnNewSubscribe,
+            2 => .DoNotSend,
+            _ => fail .Protocol("retain handling 3 doesn't exist"),
+        }
+        let options = mqtt.SubscribeOptions { no_local: (b & 4) != 0, retain_as_published: (b & 8) != 0, retain_handling, subscription_identifier: identifier }
+        subscriptions.push(mqtt.Subscription { filter, qos, options })
+    }
+    if subscriptions.is_empty() { fail .Protocol("a subscribe request has no filters") }
+    Subscribe { id, subscriptions }
+}
+
+priv fn read_unsubscribe(mut r: std.bytes.Reader, v5: bool) -> Unsubscribe from {} fails { mqtt.Error } {
+    let id = get_id(mut r)?
+    if v5 {
+        let ignored: Vec<mqtt.UserProperty> = []
+        let p = properties(mut r)?
+        while p.next()? is .Some(key) { if key == USER_PROPERTY { read_user_property(mut p.r, mut ignored)? } else { fail misplaced(key) } }
+    }
+    let filters: Vec<str> = []
+    while !r.is_empty() { filters.push(get_text(mut r)?) }
+    if filters.is_empty() { fail .Protocol("an unsubscribe request has no filters") }
+    Unsubscribe { id, filters }
+}
+
+// ---- Writing ----
+
+pub fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn varint_len(n: u64) -> u64 { if n < 0x80 { 1 } else if n < 0x4000 { 2 } else if n < 0x20_0000 { 3 } else { 4 } }
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str) { put_bytes(mut out, text) }
+
+/// The caller has checked that it fits: see [[check_text]].
+priv fn put_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u16_be(bytes.len().to_u16())
+    out.push_bytes(bytes)
+}
+
+priv fn put_user_properties(mut out: std.bytes.Bytes, all: Vec<mqtt.UserProperty>) {
+    for p in all {
+        out.push_byte(USER_PROPERTY)
+        put_text(mut out, p.name)
+        put_text(mut out, p.value)
+    }
+}
+
+priv fn put_message_properties(mut out: std.bytes.Bytes, p: mqtt.Properties) {
+    if p.correlation_data is .Some(data) {
+        out.push_byte(CORRELATION_DATA)
+        put_bytes(mut out, data)
+    }
+    put_user_properties(mut out, p.user_properties)
+    for n in p.subscription_identifiers {
+        out.push_byte(SUBSCRIPTION_IDENTIFIER)
+        push_varint(mut out, n.to_u64())
+    }
+    if p.content_type is .Some(text) {
+        out.push_byte(CONTENT_TYPE)
+        put_text(mut out, text)
+    }
+}
+
+priv fn put_first_properties(mut out: std.bytes.Bytes, p: mqtt.Properties) {
+    if p.payload_format_indicator { out.push_bytes([PAYLOAD_FORMAT, 1u8]) }
+    if p.message_expiry_interval is .Some(n) { put_u32(mut out, MESSAGE_EXPIRY, n) }
+}
+
+priv fn put_response_topic(mut out: std.bytes.Bytes, p: mqtt.Properties) {
+    if p.response_topic is .Some(text) {
+        out.push_byte(RESPONSE_TOPIC)
+        put_text(mut out, text)
+    }
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, key: u8, n: u32) {
+    out.push_byte(key)
+    out.push_u32_be(n)
+}
+
+priv fn put_u16(mut out: std.bytes.Bytes, key: u8, n: u16) {
+    out.push_byte(key)
+    out.push_u16_be(n)
+}
+
+priv fn has_none(p: mqtt.Properties) -> bool {
+    !p.payload_format_indicator && p.message_expiry_interval is .None && p.content_type is .None && p.response_topic is .None && p.correlation_data is .None
+        && p.user_properties.is_empty() && p.subscription_identifiers.is_empty()
+}
+
+/// Everything of a PUBLISH that isn't in the message itself.
+@derive(Copy)
+pub struct Delivery {
+    pub id: u16 = 0,
+    pub duplicate: bool = false,
+    pub topic_alias: u16 = 0,
+    /// The broker knows the topic from the alias.
+    pub alias_only: bool = false,
+}
+
+/// The properties of a PUBLISH, as bytes.
+priv fn publish_properties(p: mqtt.Properties, topic_alias: u16, version: mqtt.Version) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if version is .V5 && (topic_alias != 0 || !has_none(p)) {
+        put_first_properties(mut out, p)
+        if topic_alias != 0 { put_u16(mut out, TOPIC_ALIAS, topic_alias) }
+        put_response_topic(mut out, p)
+        put_message_properties(mut out, p)
+    }
+    out
+}
+
+/// What comes after the fixed header.
+priv fn publish_body_len(topic_len: u64, payload_len: u64, qos: mqtt.QoS, props_len: u64, version: mqtt.Version) -> u64 {
+    2 + topic_len + (if qos is .AtMostOnce { 0 } else { 2 }) + (if version is .V5 { varint_len(props_len) + props_len } else { 0 }) + payload_len
+}
+
+/// Include both variable-length prefixes, even when an alias changes their widths.
+pub fn publish_len(topic: str, payload: [u8], options: mqtt.PublishOptions, version: mqtt.Version, delivery: Delivery = Delivery {}) -> u64 {
+    let props_len = publish_properties(options.properties, delivery.topic_alias, version).len()
+    let body = publish_body_len(if delivery.alias_only { 0 } else { topic.len() }, payload.len(), options.qos, props_len, version)
+    1 + varint_len(body) + body
+}
+
+/// SUBSCRIBE and UNSUBSCRIBE share an identifier and a list of length-prefixed filters.
+priv fn request_len(filters: u64, identifier: Option<u32>, version: mqtt.Version) -> u64 {
+    let props = if identifier is .Some(n) { 1 + varint_len(n.to_u64()) } else { 0 }
+    let body = 2 + filters + (if version is .V5 { 1 + props } else { 0 })
+    1 + varint_len(body) + body
+}
+
+/// Appends a PUBLISH, without copying the message first.
+pub fn write_publish(mut out: std.bytes.Bytes, topic: str, payload: [u8], options: mqtt.PublishOptions, d: Delivery, version: mqtt.Version) {
+    let flags = (if d.duplicate { 8u8 } else { 0 }) | (options.qos.value() << 1) | (if options.retain { 1 } else { 0 })
+    let props = publish_properties(options.properties, d.topic_alias, version)
+    let topic_len = if d.alias_only { 0 } else { topic.len() }
+    out.push_byte(0x30 | flags)
+    push_varint(mut out, publish_body_len(topic_len, payload.len(), options.qos, props.len(), version))
+    out.push_u16_be(topic_len.to_u16())
+    if !d.alias_only { out.push_str(topic) }
+    if !(options.qos is .AtMostOnce) { out.push_u16_be(d.id) }
+    if version is .V5 { put_section(mut out, props) }
+    out.push_bytes(payload)
+}
+
+/// Appends a PUBACK, PUBREC, PUBREL or PUBCOMP.
+pub fn write_ack(mut out: std.bytes.Bytes, kind: AckKind, id: u16, reason: mqtt.ReasonCode, version: mqtt.Version) {
+    out.push_byte(match kind {
+        .PubAck => 0x40,
+        .PubRec => 0x50,
+        .PubRel => 0x62,
+        .PubComp => 0x70,
+    })
+    let short = version is .V3_1_1 || reason is .Success
+    out.push_byte(if short { 2 } else { 3 })
+    out.push_u16_be(id)
+    if !short { out.push_byte(reason.value()) }
+}
+
+/// Appends `first`, the length of `body`, and `body`.
+priv fn put_packet(mut out: std.bytes.Bytes, first: u8, body: std.bytes.Bytes) {
+    out.push_byte(first)
+    push_varint(mut out, body.len())
+    out.push_bytes(body)
+}
+
+priv fn put_section(mut out: std.bytes.Bytes, props: std.bytes.Bytes) {
+    push_varint(mut out, props.len())
+    out.push_bytes(props)
+}
+
+priv fn put_reason_string(mut out: std.bytes.Bytes, message: str) {
+    let props = std.bytes.Bytes.new()
+    if !message.is_empty() {
+        props.push_byte(REASON_STRING)
+        put_text(mut props, message)
+    }
+    put_section(mut out, props)
+}
+
+/// Appends any packet.
+pub fn write(mut out: std.bytes.Bytes, p: Packet, version: mqtt.Version) {
+    let v5 = version is .V5
+    let body = std.bytes.Bytes.new()
+    match p {
+        .Connect(c) => {
+            write_connect(mut body, c, v5)
+            put_packet(mut out, 0x10, body)
+        },
+        .ConnAck(a) => {
+            write_connack(mut body, a, v5)
+            put_packet(mut out, 0x20, body)
+        },
+        .Publish(m) => {
+            let options = mqtt.PublishOptions { qos: m.message.qos, retain: m.message.retain, properties: m.message.properties.clone() }
+            let d = Delivery { id: m.id, duplicate: m.message.duplicate, topic_alias: m.topic_alias, alias_only: m.message.topic.is_empty() }
+            write_publish(mut out, m.message.topic, m.message.payload, options, d, version)
+        },
+        .Ack(a) => write_ack(mut out, a.kind, a.id, a.reason, version),
+        .Subscribe(s) => {
+            body.push_u16_be(s.id)
+            if v5 {
+                let props = std.bytes.Bytes.new()
+                if !s.subscriptions.is_empty() && s.subscriptions[0].options.subscription_identifier is .Some(n) {
+                    props.push_byte(SUBSCRIPTION_IDENTIFIER)
+                    push_varint(mut props, n.to_u64())
+                }
+                put_section(mut body, props)
+            }
+            for one in s.subscriptions {
+                put_text(mut body, one.filter)
+                body.push_byte(one.qos.value() | (if v5 { option_bits(one.options) } else { 0 }))
+            }
+            put_packet(mut out, 0x82, body)
+        },
+        .SubAck(a) => {
+            body.push_u16_be(a.id)
+            if v5 { put_reason_string(mut body, a.message) }
+            for reason in a.reasons { body.push_byte(if v5 || !reason.is_error() { reason.value() } else { 0x80 }) }
+            put_packet(mut out, 0x90, body)
+        },
+        .Unsubscribe(u) => {
+            body.push_u16_be(u.id)
+            if v5 { body.push_byte(0) }
+            for filter in u.filters { put_text(mut body, filter) }
+            put_packet(mut out, 0xa2, body)
+        },
+        .UnsubAck(a) => {
+            body.push_u16_be(a.id)
+            if v5 {
+                put_reason_string(mut body, a.message)
+                for reason in a.reasons { body.push_byte(reason.value()) }
+            }
+            put_packet(mut out, 0xb0, body)
+        },
+        .PingReq => out.push_bytes([0xc0u8, 0]),
+        .PingResp => out.push_bytes([0xd0u8, 0]),
+        .Disconnect(d) => {
+            if v5 && (!(d.reason is .Success) || !d.message.is_empty()) {
+                body.push_byte(d.reason.value())
+                if !d.message.is_empty() { put_reason_string(mut body, d.message) }
+            }
+            put_packet(mut out, 0xe0, body)
+        },
+    }
+}
+
+priv fn option_bits(o: mqtt.SubscribeOptions) -> u8 {
+    let handling: u8 = match o.retain_handling {
+        .SendOnSubscribe => 0,
+        .SendOnNewSubscribe => 0x10,
+        .DoNotSend => 0x20,
+    }
+    handling | (if o.no_local { 4 } else { 0 }) | (if o.retain_as_published { 8 } else { 0 })
+}
+
+priv fn write_connect(mut out: std.bytes.Bytes, c: Connect, v5: bool) {
+    put_text(mut out, "MQTT")
+    out.push_byte(if v5 { 5 } else { 4 })
+    let flags: u8 = if c.clean_start { 2 } else { 0 }
+    if c.will is .Some(w) { flags |= 4 | (w.qos.value() << 3) | (if w.retain { 0x20 } else { 0 }) }
+    if c.password is .Some(_) { flags |= 0x40 }
+    if c.username is .Some(_) { flags |= 0x80 }
+    out.push_byte(flags)
+    out.push_u16_be(c.keep_alive)
+    if v5 {
+        let props = std.bytes.Bytes.new()
+        if c.session_expiry_interval != 0 { put_u32(mut props, SESSION_EXPIRY, c.session_expiry_interval) }
+        if c.receive_maximum != 65_535 { put_u16(mut props, RECEIVE_MAXIMUM, c.receive_maximum) }
+        if c.maximum_packet_size is .Some(n) { put_u32(mut props, MAXIMUM_PACKET_SIZE, n) }
+        if c.topic_alias_maximum != 0 { put_u16(mut props, TOPIC_ALIAS_MAXIMUM, c.topic_alias_maximum) }
+        put_user_properties(mut props, c.user_properties)
+        put_section(mut out, props)
+    }
+    put_text(mut out, c.client_id)
+    if c.will is .Some(w) {
+        if v5 {
+            let props = std.bytes.Bytes.new()
+            if w.delay_interval != 0 { put_u32(mut props, WILL_DELAY, w.delay_interval) }
+            put_first_properties(mut props, w.properties)
+            put_response_topic(mut props, w.properties)
+            put_message_properties(mut props, w.properties)
+            put_section(mut out, props)
+        }
+        put_text(mut out, w.topic)
+        put_bytes(mut out, w.payload)
+    }
+    if c.username is .Some(name) { put_text(mut out, name) }
+    if c.password is .Some(secret) { put_bytes(mut out, secret) }
+}
+
+priv fn write_connack(mut out: std.bytes.Bytes, a: ConnAck, v5: bool) {
+    out.push_byte(if a.session_present { 1 } else { 0 })
+    if !v5 {
+        out.push_byte(to_return_code(a.reason))
+        return
+    }
+    out.push_byte(a.reason.value())
+    let props = std.bytes.Bytes.new()
+    if a.session_expiry_interval is .Some(n) { put_u32(mut props, SESSION_EXPIRY, n) }
+    if a.receive_maximum != 65_535 { put_u16(mut props, RECEIVE_MAXIMUM, a.receive_maximum) }
+    if !(a.maximum_qos is .ExactlyOnce) { props.push_bytes([MAXIMUM_QOS, a.maximum_qos.value()]) }
+    if !a.retain_available { props.push_bytes([RETAIN_AVAILABLE, 0u8]) }
+    if a.maximum_packet_size is .Some(n) { put_u32(mut props, MAXIMUM_PACKET_SIZE, n) }
+    if a.assigned_client_id is .Some(id) {
+        props.push_byte(ASSIGNED_CLIENT_ID)
+        put_text(mut props, id)
+    }
+    if a.topic_alias_maximum != 0 { put_u16(mut props, TOPIC_ALIAS_MAXIMUM, a.topic_alias_maximum) }
+    if !a.message.is_empty() {
+        props.push_byte(REASON_STRING)
+        put_text(mut props, a.message)
+    }
+    if !a.wildcard_available { props.push_bytes([WILDCARD_AVAILABLE, 0u8]) }
+    if !a.identifiers_available { props.push_bytes([IDENTIFIERS_AVAILABLE, 0u8]) }
+    if !a.shared_available { props.push_bytes([SHARED_AVAILABLE, 0u8]) }
+    if a.server_keep_alive is .Some(n) { put_u16(mut props, SERVER_KEEP_ALIVE, n) }
+    put_section(mut out, props)
+}

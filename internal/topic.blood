@@ -1,0 +1,111 @@
+/// The rules for topic names, topic filters and other text that goes into packets.
+namespace mqtt.internal
+
+/// The longest text or binary value the format can carry.
+pub const MAX_LEN: u64 = 65_535
+
+priv const SHARE: str = "$$share/"
+
+/// Fails if `text` can't be sent. `what` names it, for the error.
+pub fn check_text(text: str, what: str) fails { mqtt.Error } {
+    if text.len() > MAX_LEN { fail .Argument("$what is longer than $MAX_LEN bytes") }
+    let bytes: [u8] = text
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() { fail .Argument("$what has a null character") }
+}
+
+/// Fails unless `topic` can be published to.
+pub fn check_topic(topic: str, what: str = "the topic") fails { mqtt.Error } {
+    if topic.is_empty() { fail .Argument("$what is empty") }
+    check_text(topic, what)?
+    let bytes: [u8] = topic
+    if std.bytes.find_byte2(bytes, 0, bytes.len(), '+', '#') < bytes.len() { fail .Argument("$what has a wildcard, which only subscriptions may have") }
+}
+
+/// Fails unless `filter` can be subscribed to.
+pub fn check_filter(filter: str) fails { mqtt.Error } {
+    check_text(filter, "the topic filter")?
+    if is_shared(filter) || filter == "$$share" {
+        let rest: view str = if filter.len() > SHARE.len() { filter[SHARE.len()..] } else { "" }
+        let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+        if slash == 0 || slash == rest.len() { fail .Argument("a shared subscription looks like $$share/name/filter") }
+        let name: [u8] = rest[0..slash]
+        if std.bytes.find_byte2(name, 0, slash, '+', '#') < slash { fail .Argument("the name of a shared subscription has a wildcard") }
+    }
+    let pattern: [u8] = without_share(filter)
+    if pattern.is_empty() { fail .Argument("the topic filter is empty") }
+    for i in 0..pattern.len() {
+        if pattern[i] != '+' && pattern[i] != '#' { continue }
+        let alone = (i == 0 || pattern[i - 1] == '/') && (i + 1 == pattern.len() || pattern[i + 1] == '/')
+        if !alone { fail .Argument("a wildcard in a topic filter must stand alone between slashes") }
+        if pattern[i] == '#' && i + 1 != pattern.len() { fail .Argument("# must be the last character of a topic filter") }
+    }
+}
+
+/// True for `$share/name/filter`, where every message goes to one of the subscribers.
+pub fn is_shared(filter: str) -> bool { filter.starts_with(SHARE) }
+
+/// The filter without `$share/name/`.
+pub fn without_share(filter: str) -> view str from { filter } {
+    if !is_shared(filter) { return filter }
+    let slash = std.text.find_byte_in(filter, SHARE.len(), filter.len(), '/')
+    if slash == filter.len() { "" } else { filter[slash + 1..] }
+}
+
+pub fn has_wildcard(filter: str) -> bool {
+    let bytes: [u8] = filter
+    std.bytes.find_byte2(bytes, 0, bytes.len(), '+', '#') < bytes.len()
+}
+
+/// Whether `topic` is one of those `filter` stands for. Tells messages of several subscriptions
+/// apart. `$share/name/` in front of a filter is skipped.
+///
+/// ```blood
+/// assert mqtt.matches("home/+/temperature", "home/kitchen/temperature")
+/// ```
+pub fn mqtt.matches(filter: str, topic: str) -> bool {
+    let f: [u8] = without_share(filter)
+    let t: [u8] = topic
+    // Wildcards at the start don't cover the broker's own topics, such as `$SYS/uptime`.
+    if !t.is_empty() && t[0] == '$' && !f.is_empty() && (f[0] == '+' || f[0] == '#') { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < f.len() {
+        if f[i] == '#' { return true }
+        if f[i] == '+' {
+            while j < t.len() && t[j] != '/' { j += 1 }
+            i += 1
+            continue
+        }
+        if j == t.len() {
+            // `a/#` stands for `a` too.
+            return f[i] == '/' && i + 2 == f.len() && f[i + 1] == '#'
+        }
+        if f[i] != t[j] { return false }
+        i += 1
+        j += 1
+    }
+    j == t.len()
+}
+
+pub fn check_user_properties(all: Vec<mqtt.UserProperty>) fails { mqtt.Error } {
+    for p in all {
+        check_text(p.name, "a user property")?
+        check_text(p.value, "a user property")?
+    }
+}
+
+/// Fails if `p` can't be sent with a message.
+pub fn check_properties(p: mqtt.Properties, version: mqtt.Version) fails { mqtt.Error } {
+    if version is .V3_1_1 {
+        if p != (mqtt.Properties {}) { fail .Argument("message properties need MQTT 5") }
+        return
+    }
+    if p.content_type is .Some(text) { check_text(text, "the content type")? }
+    if p.response_topic is .Some(text) { check_topic(text, "the response topic")? }
+    if p.correlation_data is .Some(data) && data.len() > MAX_LEN { fail .Argument("the correlation data is longer than ${MAX_LEN} bytes") }
+    if !p.subscription_identifiers.is_empty() { fail .Argument("only the broker sets subscription identifiers") }
+    check_user_properties(p.user_properties)?
+}
+
+/// `host:port`, with brackets around IPv6.
+pub fn address(c: mqtt.Config) -> str { if c.host.contains(":") { "[${c.host}]:${c.port}" } else { "${c.host}:${c.port}" } }

@@ -1,0 +1,161 @@
+/// The broker inside a [[mqtt.Fake]].
+namespace mqtt.internal
+
+pub struct FakeState {
+    pub version: mqtt.Version,
+    /// Packets on their way to the client.
+    pub outbox: std.bytes.Bytes,
+    pub subscriptions: Vec<mqtt.Subscription>,
+    pub published: Vec<mqtt.Message>,
+    /// mqtt.QoS 2 messages that wait for PUBREL.
+    pub open: Vec<u16>,
+    /// Filters whose messages and subscriptions are refused, and why.
+    pub refusals: Vec<(str, mqtt.ReasonCode)>,
+    /// Messages for topics nobody has subscribed to yet.
+    pub early: Vec<mqtt.Message>,
+    pub last_id: u16,
+    /// Goes up when the connection is cut.
+    pub connection: u64,
+}
+
+pub struct FakeScript { pub shared: std.sync.Shared<std.sync.Mutex<FakeState>> }
+
+/// One connection to a fake.
+pub struct FakeLine {
+    pub script: FakeScript,
+    pub connection: u64,
+}
+
+pub fn share_script(s: FakeScript) -> FakeScript { FakeScript { shared: s.shared.share() } }
+
+pub fn release_script(move script: FakeScript) {
+    let FakeScript { shared } = move script
+    std.sync.Shared.release_mutex(move shared)
+}
+
+pub fn open_fake_line(script: FakeScript) -> FakeLine {
+    let connection = std.sync.Shared.with_mutex(script.shared) { mut s =>
+        s.outbox.clear()
+        s.subscriptions = []
+        s.open = []
+        s.connection
+    }
+    FakeLine { script: share_script(script), connection }
+}
+
+pub fn fake_hang_up(move line: FakeLine) {
+    let FakeLine { script, .. } = move line
+    release_script(move script)
+}
+
+/// Takes in whole packets from the client, and gets the answers ready.
+pub fn fake_hear(mut line: FakeLine, bytes: [u8]) fails { mqtt.Error } {
+    std.sync.Shared.with_mutex(line.script.shared) { mut s => if s.connection == line.connection { s.hear(bytes)? } }
+}
+
+pub fn fake_say(mut line: FakeLine, mut out: std.bytes.Bytes) -> Moved {
+    std.sync.Shared.with_mutex(line.script.shared) { mut s =>
+        if s.connection != line.connection { return Moved.Ended }
+        let n = s.outbox.len()
+        out.push_bytes(s.outbox)
+        s.outbox.clear()
+        if n == 0 { Moved.Blocked } else { Moved.Bytes(n) }
+    }
+}
+
+pub fn FakeState.hear(mut s: FakeState, bytes: [u8]) fails { mqtt.Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(frame) = next_frame(bytes[at..], MAX_PACKET_SIZE)? else { fail .Protocol("the client sent half a packet") }
+        let packet = decode(bytes[at..at + frame.length], s.version)?
+        at += frame.length
+        s.answer(move packet)
+    }
+}
+
+pub fn FakeState.say(mut s: FakeState, p: Packet) { write(mut s.outbox, p, s.version) }
+
+pub fn FakeState.refusal(s: FakeState, topic: str) -> Option<mqtt.ReasonCode> {
+    for (filter, reason) in s.refusals { if filter == topic || mqtt.matches(filter, topic) { return .Some(reason) } }
+    .None
+}
+
+pub fn FakeState.answer(mut s: FakeState, move packet: Packet) {
+    match move packet {
+        .Connect(_) => s.say(.ConnAck(ConnAck {})),
+        .Publish(p) => s.take(move p),
+        .Ack(a) => match a.kind {
+            .PubRec => s.say(.Ack(Ack { kind: .PubRel, id: a.id })),
+            .PubRel => {
+                let id = a.id
+                s.open.retain() { other => other != id }
+                s.say(.Ack(Ack { kind: .PubComp, id }))
+            },
+            _ => (),
+        },
+        .Subscribe(r) => {
+            let reasons: Vec<mqtt.ReasonCode> = []
+            for one in r.subscriptions {
+                if s.refusal(one.filter) is .Some(reason) {
+                    reasons.push(reason)
+                    continue
+                }
+                s.subscriptions.retain() { old => old.filter != one.filter }
+                s.subscriptions.push(one.clone())
+                reasons.push(mqtt.ReasonCode.from_value(one.qos.value()))
+            }
+            s.say(.SubAck(SubAck { id: r.id, reasons }))
+            let early = std.mem.replace(mut s.early, [])
+            for m in move early { if !s.pass_on(m) { s.early.push(m) } }
+        },
+        .Unsubscribe(r) => {
+            let reasons = [if s.is_subscribed(filter) { mqtt.ReasonCode.Success } else { mqtt.ReasonCode.NoSubscriptionExisted } for filter in r.filters]
+            s.subscriptions.retain() { old => !r.filters.contains(old.filter) }
+            s.say(.UnsubAck(SubAck { id: r.id, reasons }))
+        },
+        .PingReq => s.say(.PingResp),
+        _ => (),
+    }
+}
+
+pub fn FakeState.is_subscribed(s: FakeState, filter: str) -> bool {
+    for one in s.subscriptions { if one.filter == filter { return true } }
+    false
+}
+
+pub fn FakeState.take(mut s: FakeState, move p: Publish) {
+    let m = p.message
+    let reason: mqtt.ReasonCode = if s.version is .V5 { s.refusal(m.topic) ?? .Success } else { .Success }
+    match m.qos {
+        .AtMostOnce => (),
+        .AtLeastOnce => s.say(.Ack(Ack { kind: .PubAck, id: p.id, reason })),
+        .ExactlyOnce => {
+            s.say(.Ack(Ack { kind: .PubRec, id: p.id, reason }))
+            if s.open.contains(p.id) { return }
+            if !reason.is_error() { s.open.push(p.id) }
+        },
+    }
+    if reason.is_error() { return }
+    let _ = s.pass_on(m)
+    s.published.push(m)
+}
+
+/// Sends `m` to the client if it has a matching subscription.
+pub fn FakeState.pass_on(mut s: FakeState, m: mqtt.Message) -> bool {
+    let best: Option<mqtt.QoS> = .None
+    let identifiers: Vec<u32> = []
+    for one in s.subscriptions {
+        if !mqtt.matches(one.filter, m.topic) { continue }
+        best = .Some(std.num.max(best ?? .AtMostOnce, std.num.min(m.qos, one.qos)))
+        if one.options.subscription_identifier is .Some(n) { identifiers.push(n) }
+    }
+    let .Some(qos) = best else { return false }
+    let id: u16 = if qos is .AtMostOnce { 0 } else {
+        s.last_id = if s.last_id == 65_535 { 1 } else { s.last_id + 1 }
+        s.last_id
+    }
+    let copy = mqtt.Message { qos, duplicate: false, delivery: 0, ..m.clone() }
+    copy.properties.subscription_identifiers = identifiers
+    s.say(.Publish(Publish { id, message: copy }))
+    true
+}

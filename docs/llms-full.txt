@@ -1,0 +1,1112 @@
+# mqtt: MQTT client for Blood
+
+> mqtt is an MQTT 5.0 and 3.1.1 client for the Blood programming language, with QoS 0 to 2, automatic reconnecting, TLS and WebSocket.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/
+
+# mqtt
+
+An MQTT client for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks MQTT 5.0 and 3.1.1 over TCP, TLS and WebSocket.
+
+> Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which `mqtts://` and `wss://` rely on, are unaudited.
+> This version is built and tested with Blood 0.0.21, Mosquitto 2.1.4 and EMQX 6.2.4.
+
+## Install
+
+Start a broker to try things out:
+
+```sh
+docker run --rm -p 127.0.0.1:1883:1883 eclipse-mosquitto:2.1.4-alpine mosquitto -c /mosquitto-no-auth.conf
+```
+
+Put this in your `package.blood`, then run `blood pkg lock`. The `caps` and `grants` let the client use the network.
+
+```rust
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep {
+            name: "mqtt"
+            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.1.0" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+    ]
+    grants: [
+        Grant { via: ["mqtt", "tls"], caps: [.Fs] }
+        Grant { via: ["mqtt", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+## First program
+
+```rust
+namespace app
+
+pub fn main() fails { std.sys.IoError, mqtt.Error, std.Malformed } {
+    provide { std.sys.Host } {
+        let client = mqtt.Client.connect("mqtt://localhost:1883")?
+        defer client.close()
+        let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
+        client.publish("home/kitchen/temperature", "21.5", mqtt.PublishOptions { qos: .AtLeastOnce })?
+        let message = client.recv()?
+        std.sys.Stdio.write_out("${message.topic}: ${message.text()?}\n")?
+    }
+}
+```
+
+It prints `home/kitchen/temperature: 21.5`.
+
+## Three things to know
+
+- Functions that use the client declare `needs { mqtt.Io }`.
+- The network is served while a call waits. Keep one task in `recv`, and publish from others.
+- A client must be closed. Forgetting is a compile error, and `defer client.close()` takes care of it.
+
+## Where next
+
+- [Connect](https://infinitytmbots.github.io/mqtt.blood/connect.html): URLs, TLS, logins, sessions, wills and reconnecting
+- [Publish](https://infinitytmbots.github.io/mqtt.blood/publish.html): QoS, retained messages, many messages at once
+- [Receive](https://infinitytmbots.github.io/mqtt.blood/receive.html): wildcards, shared subscriptions, acknowledging
+- [Errors](https://infinitytmbots.github.io/mqtt.blood/errors.html)
+- [Testing](https://infinitytmbots.github.io/mqtt.blood/testing.html): test your app without a broker
+- [Security and limits](https://infinitytmbots.github.io/mqtt.blood/security-and-limits.html): read this before you deploy
+- [Reference](https://infinitytmbots.github.io/mqtt.blood/reference/): every public function and type
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/connect.html
+
+# Connect
+
+`mqtt.Client.connect(url)` takes a URL. It fails if the broker can't be reached or refuses the login.
+
+| URL | Default port | |
+|---|---|---|
+| `mqtt://` | 1883 | plain text |
+| `mqtts://` | 8883 | TLS |
+| `ws://` | 80 | WebSocket, plain text. The path is often `/mqtt` |
+| `wss://` | 443 | WebSocket with TLS |
+
+A login goes in front of the host: `mqtts://user:password@broker.example.com`. Write special characters percent-encoded, such as `%40` for `@`. All other settings are fields of [`Config`](https://infinitytmbots.github.io/mqtt.blood/reference/config.html):
+
+```rust
+fn connect_device(url: str, id: str) -> mqtt.Client needs { mqtt.Io } fails { mqtt.Error } {
+    let config = mqtt.Config.from_url(url)?
+    config.client_id = id.clone()
+    config.clean_start = false
+    config.session_expiry_interval = 3_600
+    config.will = .Some(mqtt.Will { topic: "status/$id", payload: std.bytes.of_str("offline"), qos: .AtLeastOnce, retain: true })
+    let client = mqtt.Client.connect_with(config)?
+    errdefer client.close()
+    client.publish("status/$id", "online", mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+    client
+}
+```
+
+## Sessions
+
+By default, a broker forgets a client when its connection ends. This example asks it to keep the session for an hour, so that messages for the device wait until it is back.
+
+- Use a fixed `client_id`: the broker finds the session by it.
+- `clean_start: false` picks up a session that is there.
+- With MQTT 3.1.1 there is no `session_expiry_interval`, and `clean_start: false` keeps the session for as long as the broker likes.
+
+> QoS 2 promises to deliver a message exactly once. Across a lost connection, that only works with a session.
+
+## Reconnecting
+
+The client reconnects automatically. When the session is lost it restores active subscriptions, respecting pending changes such as an unsubscribe. It retries QoS 1 and reports an unknown outcome for unfinished QoS 2 publishes. It waits a second first, then twice as long after each failure, up to a minute. `reconnect: false` turns this off, and then every call fails with the reason.
+
+It doesn't come back if that would fail the same way or do harm:
+
+- The broker refuses the login or the client id.
+- Another client connected with the same `client_id`. Two clients would otherwise keep throwing each other out. Only MQTT 5 brokers tell.
+
+## Keep-alive
+
+Calls drive network progress. Keep one task in `recv` for subscriptions. A publisher that can sit idle can use `client.run()?` in a separate task for keep-alive and reconnects. Cancel the task before closing the client. If no call serves the connection, the broker can disconnect an idle client and publish its will.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/publish.html
+
+# Publish
+
+```rust
+fn switch_lamp(client: mqtt.Client, on: bool) needs { mqtt.Io } fails { mqtt.Error } {
+    client.publish("home/lamp", if on { "on" } else { "off" }, mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+}
+```
+
+`retain` asks the broker to keep the message for everybody who subscribes later. An empty payload removes it.
+
+| QoS | `publish` returns when | After a lost connection |
+|---|---|---|
+| `.AtMostOnce` | the message is written | it may be lost |
+| `.AtLeastOnce` | the broker acknowledged it | it is sent again, and can arrive twice |
+| `.ExactlyOnce` | the broker sent PUBCOMP | resumes with a [kept session](https://infinitytmbots.github.io/mqtt.blood/connect.html#sessions), otherwise the [outcome is unknown](https://infinitytmbots.github.io/mqtt.blood/errors.html#did-it-arrive) |
+
+## Many messages
+
+`publish_via_queue` waits for space. `flush` waits for earlier publishes to finish at their respective QoS and reports the first pending failure once. An interrupted QoS 0 write counts as a failure. A successful local write gives no guarantee of delivery to the broker. Use `publish` for a result per message.
+
+```rust
+fn send_readings(client: mqtt.Client, readings: Vec<str>) needs { mqtt.Io } fails { mqtt.Error } {
+    for reading in readings { client.publish_via_queue("readings", reading, mqtt.PublishOptions { qos: .AtLeastOnce })? }
+    client.flush()?
+}
+```
+
+`send_queue` limits how many messages wait. `try_publish` never waits: it fails with `QueueFull` if there is no space.
+
+MQTT 5 brokers can limit the entire outgoing packet. The client checks PUBLISH, SUBSCRIBE and UNSUBSCRIBE against the negotiated limit, including after reconnecting. If adding a topic alias would exceed the limit, it sends the plain topic.
+
+## Next to a receiving task
+
+Tasks can share a client. While one waits in `recv`, it also sends what the others publish, many messages at a time.
+
+```rust
+fn relay(client: mqtt.Client, readings: Vec<str>) needs { mqtt.Io, std.tasks.Tasks } fails { mqtt.Error } {
+    let _ = client.subscribe("commands", .AtLeastOnce)?
+    let _ = all {
+        send_readings(client, readings)?,
+        obey(client)?,
+    }
+}
+```
+
+## Properties
+
+MQTT 5 can carry more than a payload: its type, how long it stays valid, and where to send an answer.
+
+```rust
+fn answer(client: mqtt.Client, request: mqtt.Message) needs { mqtt.Io } fails { mqtt.Error } {
+    let .Some(topic) = request.properties.response_topic else { return }
+    let properties = mqtt.Properties { correlation_data: request.properties.correlation_data.clone(), content_type: .Some("text/plain") }
+    client.publish(topic, "done", mqtt.PublishOptions { qos: .AtLeastOnce, properties })?
+}
+```
+
+Time that a message with `message_expiry_interval` spends waiting in the client counts too. If it expires there, it fails with `Timeout`.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/receive.html
+
+# Receive
+
+```rust
+fn watch(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
+    let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
+    let _ = client.subscribe("home/door", .ExactlyOnce)?
+    while true {
+        let message = client.recv()?
+        if mqtt.matches("home/+/temperature", message.topic) { client.publish("log/temperature", message.payload)? }
+        if message.topic == "home/door" { client.publish("log/door", message.payload)? }
+    }
+}
+```
+
+- `+` stands for one level of a topic, and `#` for all that follow.
+- `subscribe` returns the QoS the broker granted, which can be lower than you asked for.
+- `mqtt.matches(filter, topic)` tells the messages of several subscriptions apart.
+- `recv_timeout(ms)` returns `.None` if no message comes in time.
+
+## Share the work
+
+Clients that subscribe to `$share/name/filter` with the same name form a group, and each message goes to one of them. In a Blood string, write `$$` for `$`: `"$$share/workers/jobs/#"`.
+
+## Acknowledge
+
+A message counts as acknowledged once `recv` returns it. If your program stops before it is done with a message, the message is gone. Set `manual_acks` to acknowledge it yourself:
+
+```rust
+fn store_all(client: mqtt.Client, store: (str) -> bool) needs { mqtt.Io } fails { mqtt.Error } {
+    // The client was made with `manual_acks: true`.
+    while client.recv_timeout(1_000)? is .Some(message) {
+        if store(message.text() ?? "") { client.ack(message)? }
+    }
+}
+```
+
+Workers can finish in any order. The client sends PUBACKs in QoS 1 arrival order and PUBRECs in QoS 2 arrival order. A failed handler that skips `ack` holds up later acknowledgements at that QoS. Retry the work or stop processing and recover with a [kept session](https://infinitytmbots.github.io/mqtt.blood/connect.html#sessions). Stale, repeated and foreign acknowledgements have no effect.
+
+## When messages come too fast
+
+`receive_maximum` says how many messages may wait for `recv`, 1,000 by default.
+
+The limit applies on MQTT 3.1.1 and 5, even when earlier sessions still have buffered messages. A full inbox pauses reading at the next QoS 1 or 2 delivery. This can delay later replies on the same connection, so keep a receiver running. MQTT 5 also advertises the limit to the broker. Excess QoS 0 messages can be dropped and are counted in `client.status().dropped`.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/errors.html
+
+# Errors
+
+Everything fails with `mqtt.Error`. Printing one gives a sentence for people.
+
+```rust
+fn pay(client: mqtt.Client, order: str) -> str needs { mqtt.Io } {
+    match (try client.publish("orders/paid", order, mqtt.PublishOptions { qos: .ExactlyOnce })) {
+        .Ok(_) => "sent",
+        .Err(e) if e.is_outcome_unknown() => "unclear, check before you send it again",
+        .Err(.Refused { reason: .NotAuthorized, .. }) => "this client may not publish orders",
+        .Err(e) => "publish failed: $e",
+    }
+}
+```
+
+| Error | What it means |
+|---|---|
+| `Config`, `Argument` | Something in your code or URL needs fixing. Nothing was sent. |
+| `Network`, `Timeout` | The connection failed or time ran out. If `sent` is true, the message may have arrived. |
+| `Tls` | The broker's certificate was refused. |
+| `ConnectionRefused` | The broker refused the client. `e.reason()` says why. |
+| `Refused` | The broker refused a message or subscription, or doesn't support what it asks for. |
+| `Disconnected` | The broker ended the connection and said why. |
+| `PacketTooLarge` | A packet exceeds the broker's limit, including its headers and properties. |
+| `QueueFull` | `try_publish` has no space, or the packet IDs reserved for subscription changes are in use. |
+| `Protocol` | The broker sent something that isn't valid. |
+| `Cancelled` | The task was cancelled while it waited. |
+
+## Did it arrive?
+
+Check `is_outcome_unknown()` before retrying. A QoS 2 message can be delivered before or after PUBREL, depending on the broker. If the session disappears after PUBREC but before PUBCOMP, the client reports an unknown outcome and does not publish the message again. Check a stable order ID against the consumer's records.
+
+A timeout with `sent: true` can leave a publish in progress. Retrying it can produce duplicates. Cancellation alone also gives no delivery guarantee.
+
+## Lost connections
+
+With `reconnect` on, recoverable operations continue on the next connection, subject to their deadline. An interrupted QoS 0 write or the loss of an in-progress QoS 2 session can still fail. `client.status().last_error` tells what happened.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/testing.html
+
+# Test your app without a broker
+
+`mqtt.Fake` is a small broker inside the test. Your code gets a real `Client`, and no network is used.
+
+```rust
+fn alarm(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
+    let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
+    let message = client.recv()?
+    if (std.num.parse_f64(message.text() ?? "") ?? 0.0) > 30.0 { client.publish("home/alarm", message.topic, mqtt.PublishOptions { qos: .AtLeastOnce })? }
+}
+
+test "a hot room raises the alarm" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.new()?
+        defer fake.close()
+        fake.publish("home/kitchen/temperature", "31")
+        alarm(fake.client())?
+        assert fake.published()[0].topic == "home/alarm"
+    }
+}
+```
+
+- `fake.publish(topic, payload)` sends a message as another client would. It waits until somebody subscribes.
+- `fake.published()` has every message your code published.
+- `fake.subscriptions()` has what it is subscribed to.
+- `fake.refuse(filter, reason)` turns messages and subscriptions away.
+
+## A broken connection
+
+```rust
+test "a lost connection goes unnoticed" {
+    provide { std.sys.Host } {
+        let fake = mqtt.Fake.new()?
+        defer fake.close()
+        let _ = fake.client().subscribe("home/#", .AtLeastOnce)?
+        fake.disconnect()
+        switch_lamp(fake.client(), true)?
+        assert fake.subscriptions()[0].filter == "home/#" && fake.client().status().reconnects == 1
+    }
+}
+```
+
+`mqtt.Fake.with_config(config)` uses your own settings.
+
+> The fake keeps no retained messages and no sessions. Keep a few tests against a real broker for those.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/security-and-limits.html
+
+# Security and limits
+
+> Blood's cryptography and TLS are early pre-alpha and unaudited. Don't use this in production yet.
+
+## Security
+
+- `mqtt://` and `ws://` are **plain text**. Everybody on the way can read the password and every message. Use `mqtts://` or `wss://` for anything but a local broker.
+- With TLS, the broker's certificate and host name are always checked. There is no option to skip that, and no fallback to plain text.
+- Printing a `Config` hides the login and the path, and errors never quote a URL. Printing a `Message` leaves out its payload.
+- What the broker sends is untrusted: sizes, lengths, text and topics are checked before use, and the parsers are fuzzed. At most 1,024 user properties of a packet are kept.
+- Received topics and payloads come from whoever may publish. Check them like any other input.
+- The inbox holds up to `receive_maximum` messages across reconnects. Budget for `max_packet_size` bytes per packet plus decoded properties, transport buffers, in-flight work and messages held by the application. Tune both limits.
+
+Please report vulnerabilities [privately](https://github.com/infinitytmbots/mqtt.blood/security/advisories/new).
+
+## Limits
+
+- **Unacknowledged messages live in memory.** If the process ends, they are gone. MQTT.js and Paho can keep them on disk, `rumqttc` can't.
+- **A lost session.** If the broker forgot the session, QoS 1 messages are sent again and can arrive twice. If the session disappears before PUBCOMP, a QoS 2 publish fails with `is_outcome_unknown()` even after PUBREC. The default session expires on disconnect. Reconcile with the consumer before retrying.
+- **TLS 1.3 only, without client certificates.** Blood's TLS has neither TLS 1.2 nor client certificates yet. AWS IoT Core, for example, usually wants a certificate.
+- **No enhanced authentication** (MQTT 5's `AUTH` packet), no proxies, no Unix sockets.
+- With MQTT 3.1.1, at most 100 messages are on their way at once, because the broker can't say how many it takes.
+- **One task that publishes to a topic it also receives** can take 40 ms per QoS 1 message with Mosquitto's default settings, because the broker holds small packets back. Keep another task in `recv`, or set `set_tcp_nodelay true` in Mosquitto.
+- Blood's blocking DNS lookup can extend a connection attempt beyond its deadline.
+- Tested on macOS with the two brokers above. Linux runs in CI once this is published. Windows and other brokers are untested.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/client.html
+
+# Client
+
+```rust
+pub struct Client {
+    // private fields
+}
+```
+
+A connection to a broker, which comes back by itself when it breaks.
+
+Make one and share it: tasks can use the same client at the same time. Close it when done.
+
+```rust
+let client = mqtt.Client.connect("mqtt://localhost")?
+defer client.close()
+client.subscribe("home/+/temperature", .AtLeastOnce)?
+while true {
+    let message = client.recv()?
+    handle(message.topic, message.text()?)
+}
+```
+
+There is no hidden thread. The network is served while a call waits, for all tasks at once, so
+some task should be in [`Client.recv`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-recv) most of the time. A client that nobody calls for longer
+than `keep_alive` loses its connection, and opens a new one at the next call.
+
+## Client.connect
+
+```rust
+pub fn Client.connect(url: str) -> Client needs { Io } fails { Error }
+```
+
+Connects with a URL such as `mqtt://localhost:1883`. See [`Client.connect_with`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-connect-with).
+
+## Client.connect_with
+
+```rust
+pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error }
+```
+
+Connects, and checks that the broker accepts the client. Fails if the first attempt does.
+Later on, lost connections are replaced unless `reconnect` is off.
+
+## Client.run
+
+```rust
+pub fn Client.run(c: Client) needs { Io } fails { Error }
+```
+
+Keeps the connection alive and handles reconnects without taking messages. Useful in a
+separate task for a publisher that can sit idle. Cancel that task before closing the client.
+For a subscriber, keep calling [`Client.recv`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-recv) to drain the bounded inbox.
+
+## Client.publish
+
+```rust
+pub fn Client.publish(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error }
+```
+
+Waits for a local write for QoS 0, PUBACK for QoS 1 or PUBCOMP for QoS 2.
+`payload` can be text or bytes.
+
+A lost session before PUBCOMP leaves a QoS 2 publish with an unknown outcome, even after
+PUBREC. Check [`Error.is_outcome_unknown`](https://infinitytmbots.github.io/mqtt.blood/reference/error.html#error-is-outcome-unknown) before retrying.
+
+```rust
+client.publish("home/lamp", "on")?
+client.publish("home/lamp", "on", mqtt.PublishOptions { qos: .AtLeastOnce, retain: true })?
+```
+
+## Client.publish_via_queue
+
+```rust
+pub fn Client.publish_via_queue(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error }
+```
+
+Queues a message, and waits only if `send_queue` messages are waiting already.
+
+Call [`Client.flush`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-flush) to wait for completion and check for failures.
+
+```rust
+for reading in readings { client.publish_via_queue("readings", reading, options)? }
+client.flush()?
+```
+
+## Client.try_publish
+
+```rust
+pub fn Client.try_publish(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error }
+```
+
+Like [`Client.publish_via_queue`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-publish-via-queue), but fails with `Error.QueueFull` instead of waiting.
+
+## Client.flush
+
+```rust
+pub fn Client.flush(c: Client) needs { Io } fails { Error }
+```
+
+Waits for earlier messages to finish with the same guarantees as [`Client.publish`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-publish).
+Reports the first pending queue failure once, including an interrupted QoS 0 write.
+
+## Client.subscribe
+
+```rust
+pub fn Client.subscribe(c: Client, filter: str, qos: QoS, options: SubscribeOptions = SubscribeOptions {}) -> QoS needs { Io } fails { Error }
+```
+
+Subscribes to a topic, or a pattern with `+` for one level and `#` for the rest. Returns the
+QoS the broker granted, which can be lower than `qos`.
+
+The subscription comes back by itself after a lost connection. `$share/name/filter` shares
+the messages between all clients that use the same name.
+
+## Client.subscribe_many
+
+```rust
+pub fn Client.subscribe_many(c: Client, subscriptions: Vec<Subscription>) -> Vec<Result<QoS, ReasonCode>> needs { Io } fails { Error }
+```
+
+Subscribes to several filters in one request. The result has, for each, the QoS the broker
+granted or why it refused.
+
+## Client.unsubscribe
+
+```rust
+pub fn Client.unsubscribe(c: Client, filter: str) needs { Io } fails { Error }
+```
+
+Ends a subscription. `filter` must be the same text that was subscribed to.
+
+## Client.recv
+
+```rust
+pub fn Client.recv(c: Client) -> Message needs { Io } fails { Error }
+```
+
+The next message, waiting for it as long as it takes.
+
+It counts as acknowledged from here on, unless `manual_acks` is set. Several tasks can wait,
+and each message goes to one of them.
+
+## Client.recv_timeout
+
+```rust
+pub fn Client.recv_timeout(c: Client, timeout_ms: u64) -> Option<Message> needs { Io } fails { Error }
+```
+
+The next message, or `.None` if none comes within `timeout_ms`. 0 only looks.
+
+## Client.ack
+
+```rust
+pub fn Client.ack(c: Client, message: Message) needs { Io } fails { Error }
+```
+
+Acknowledges a message, if `manual_acks` is set. Until then the broker keeps it, and sends it
+again to the next connection of the session. Workers can finish in any order. Each QoS sends
+acknowledgements in arrival order, so an unfinished message holds up later ones.
+
+Ignores QoS 0, stale receipts and receipts from other clients.
+
+## Client.status
+
+```rust
+pub fn Client.status(c: Client) -> Status
+```
+
+## Client.close
+
+```rust
+pub fn Client.close(move c: Client) needs { Io }
+```
+
+Says goodbye to the broker and closes the connection. The broker doesn't publish the will.
+
+Messages that weren't acknowledged are given up: call [`Client.flush`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-flush) first if they matter.
+
+## Status
+
+```rust
+@derive(Eq, Show)
+pub struct Status {
+    pub connected: bool,
+    /// How often a connection was lost and replaced.
+    pub reconnects: u64,
+    /// Messages that wait to be sent or acknowledged.
+    pub unacknowledged: u64,
+    /// QoS 0 messages dropped because nobody received them in time.
+    pub dropped: u64,
+    /// Why the last connection, or attempt at one, ended.
+    pub last_error: Option<Error>,
+}
+```
+
+How the client is doing.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/config.html
+
+# Config
+
+```rust
+pub struct Config {
+    /// A host name, or an IPv4 or IPv6 address without brackets.
+    pub host: str,
+    pub port: u16 = 1883,
+    pub transport: Transport = .Tcp,
+    /// The path and query of the WebSocket's URL.
+    pub path: str = "/",
+    pub version: Version = .V5,
+    /// Names this client to the broker. A second client with the same id throws the first one out.
+    /// Empty makes up a random one.
+    pub client_id: str = "",
+    pub username: Option<str> = .None,
+    pub password: Option<Vec<u8>> = .None,
+    /// Forget what the broker kept from an earlier run: subscriptions, and messages that arrived in
+    /// the meantime.
+    pub clean_start: bool = true,
+    /// Seconds the broker keeps the session after the connection ends. `0xffff_ffff` is forever.
+    /// MQTT 5 only: with 3.1.1, `clean_start: false` keeps it.
+    pub session_expiry_interval: u32 = 0,
+    /// Seconds without traffic after which the client pings the broker. 0 turns that off. The
+    /// broker can overrule it.
+    pub keep_alive: u16 = 60,
+    pub will: Option<Will> = .None,
+    /// Sent to the broker when connecting.
+    pub user_properties: Vec<UserProperty> = [],
+    /// Deadline for connecting, including TLS and login. Blocking DNS can overrun it.
+    pub connect_timeout_ms: u64 = 10_000,
+    /// Limit for each `publish`, `subscribe`, `unsubscribe` and `flush`. 0 means none.
+    pub timeout_ms: u64 = 30_000,
+    /// Connect again when the connection breaks.
+    pub reconnect: bool = true,
+    /// The first wait before connecting again. It doubles each time, with some randomness, up to
+    /// `reconnect_max_ms`.
+    pub reconnect_min_ms: u64 = 1_000,
+    pub reconnect_max_ms: u64 = 60_000,
+    /// Messages that may wait to be sent or acknowledged.
+    pub send_queue: u64 = 1_000,
+    /// Inbox capacity across sessions on both versions. Reliable deliveries pause when full.
+    /// MQTT 5 also advertises this to the broker. Status.dropped counts excess QoS 0.
+    pub receive_maximum: u16 = 1_000,
+    /// The largest packet to accept from the broker, in bytes.
+    pub max_packet_size: u32 = 1_048_576,
+    /// How many topics the broker may shorten to a number. MQTT 5 only.
+    pub topic_alias_maximum: u16 = 0,
+    /// Shorten topics to numbers when publishing, as far as the broker allows. MQTT 5 only.
+    pub auto_topic_alias: bool = false,
+    /// Leave acknowledging messages to you: see Client.ack.
+    pub manual_acks: bool = false,
+    /// PEM file with the certificate authorities to trust instead of the system's.
+    pub tls_ca_file: str = "",
+}
+```
+
+Everything a [`Client`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client) can be told. Every field but `host` has a default.
+
+## Config.from_url
+
+```rust
+pub fn Config.from_url(url: str) -> Config from {} fails { Error }
+```
+
+Reads `mqtt://`, `mqtts://`, `ws://` or `wss://`, then `user:password@` if there is a login, and
+`host:port`. Special characters in the login must be percent-encoded.
+
+URLs hold passwords, and a typo can put one anywhere, so errors never quote the URL.
+
+## Config.validate
+
+```rust
+pub fn Config.validate(c: Config) fails { Error }
+```
+
+Fails if the settings can't work together. Connecting does this first.
+
+## Transport
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    /// `mqtt://`. Everything, passwords included, travels as plain text.
+    Tcp,
+    /// `mqtts://`.
+    Tls,
+    /// `ws://`. Plain text, like `Tcp`.
+    WebSocket,
+    /// `wss://`.
+    WebSocketTls,
+}
+```
+
+How to reach the broker.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/error.html
+
+# Error
+
+```rust
+@derive(Eq)
+pub enum Error {
+    /// The URL or a setting is wrong. The text never quotes the URL.
+    Config(str),
+    /// An argument that MQTT doesn't allow, such as a topic with a wildcard in it.
+    Argument(str),
+    /// The connection couldn't be opened, or broke. `sent` is true if the packet may have reached
+    /// the broker.
+    Network { address: str, reason: str, sent: bool },
+    /// TLS refused the broker, or the broker refused TLS.
+    Tls { address: str, reason: str },
+    /// Time ran out. `sent` is true if the packet may have reached the broker.
+    Timeout { doing: str, sent: bool },
+    /// The broker refused the connection.
+    ConnectionRefused { reason: ReasonCode, message: str },
+    /// The broker refused a publish, subscribe or unsubscribe.
+    Refused { reason: ReasonCode, message: str },
+    /// The broker ended the connection and said why.
+    Disconnected { reason: ReasonCode, message: str },
+    /// The broker sent something that isn't valid MQTT.
+    Protocol(str),
+    /// The packet is larger than the broker accepts.
+    PacketTooLarge { size: u64, max: u64 },
+    /// The publish queue or the subscription request queue is full.
+    QueueFull,
+    /// The task was cancelled while it waited.
+    Cancelled,
+}
+```
+
+Every failure in this package.
+
+## Error.is_outcome_unknown
+
+```rust
+pub fn Error.is_outcome_unknown(e: Error) -> bool
+```
+
+True if a message may have arrived although publishing it failed. Check before you repeat one
+that must not arrive twice.
+
+## Error.reason
+
+```rust
+pub fn Error.reason(e: Error) -> Option<ReasonCode>
+```
+
+The broker's reason code, if it gave one.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/fake.html
+
+# Fake
+
+```rust
+pub struct Fake {
+    // private fields
+}
+```
+
+A small broker inside the test. It needs no network and no other program.
+
+Your code gets a real [`Client`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client), so acknowledgements, queues and reconnecting behave as they do
+in production. The fake passes messages on to matching subscriptions, but doesn't keep retained
+messages or sessions.
+
+```rust
+let fake = mqtt.Fake.new()?
+defer fake.close()
+fake.publish("home/kitchen/temperature", "31")
+watch_temperature(fake.client())?
+assert fake.published()[0].topic == "home/alarm"
+```
+
+## Fake.new
+
+```rust
+pub fn Fake.new() -> Fake needs { Io } fails { Error }
+```
+
+Starts a fake broker, with a client that is connected to it.
+
+## Fake.with_config
+
+```rust
+pub fn Fake.with_config(config: Config) -> Fake needs { Io } fails { Error }
+```
+
+Like [`Fake.new`](https://infinitytmbots.github.io/mqtt.blood/reference/fake.html#fake-new), with your own settings. Where they say to connect to is ignored.
+
+## Fake.client
+
+```rust
+pub fn Fake.client(f: Fake) -> view Client from { f }
+```
+
+The client to hand to the code under test.
+
+## Fake.publish
+
+```rust
+pub fn Fake.publish(f: Fake, topic: str, payload: [u8], options: PublishOptions = PublishOptions {})
+```
+
+Publishes a message as another client would. It waits if nobody has subscribed to it yet.
+
+## Fake.published
+
+```rust
+pub fn Fake.published(f: Fake) -> Vec<Message>
+```
+
+Every message the client published so far, oldest first.
+
+## Fake.subscriptions
+
+```rust
+pub fn Fake.subscriptions(f: Fake) -> Vec<Subscription>
+```
+
+What the client is subscribed to now.
+
+## Fake.refuse
+
+```rust
+pub fn Fake.refuse(f: Fake, filter: str, reason: ReasonCode)
+```
+
+Refuses messages to topics that match `filter`, and subscriptions to `filter`, from now on.
+MQTT 3.1.1 can't refuse messages, so there it only does the second.
+
+## Fake.disconnect
+
+```rust
+pub fn Fake.disconnect(f: Fake)
+```
+
+Breaks the connection. The client comes back as it would in production.
+
+## Fake.close
+
+```rust
+pub fn Fake.close(move f: Fake) needs { Io }
+```
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/message.html
+
+# Message
+
+```rust
+@derive(Eq)
+pub struct Message {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: QoS = .AtMostOnce,
+    /// The broker had kept this message, and sends it because you subscribed.
+    pub retain: bool = false,
+    /// The broker sent it before, but can't tell if it arrived.
+    pub duplicate: bool = false,
+    pub properties: Properties = Properties {},
+    /// Names this delivery, for Client.ack. 0 if there is nothing to acknowledge.
+    pub delivery: u64 = 0,
+}
+```
+
+A message from the broker.
+
+## Message.text
+
+```rust
+pub fn Message.text(m: Message) -> str fails { std.Malformed }
+```
+
+The payload as text.
+
+## UserProperty
+
+```rust
+@derive(Eq, Show)
+pub struct UserProperty {
+    pub name: str,
+    pub value: str,
+}
+```
+
+A name and a value of your own, carried along with a message. Names may repeat.
+
+## Properties
+
+```rust
+@derive(Eq, Show)
+pub struct Properties {
+    /// The payload is UTF-8 text.
+    pub payload_format_indicator: bool = false,
+    /// Seconds after which the broker drops the message if it couldn't deliver it.
+    pub message_expiry_interval: Option<u32> = .None,
+    /// What the payload is, such as `application/json`.
+    pub content_type: Option<str> = .None,
+    /// Where to send an answer.
+    pub response_topic: Option<str> = .None,
+    /// Lets the sender of a request recognise the answer.
+    pub correlation_data: Option<Vec<u8>> = .None,
+    pub user_properties: Vec<UserProperty> = [],
+    /// The identifiers of the subscriptions that matched. Only on messages you receive.
+    pub subscription_identifiers: Vec<u32> = [],
+}
+```
+
+What MQTT 5 can say about a message, with the specification's names.
+
+Leave it empty with MQTT 3.1.1, which can't carry any of it.
+
+## PublishOptions
+
+```rust
+@derive(Eq, Show)
+pub struct PublishOptions {
+    pub qos: QoS = .AtMostOnce,
+    /// Ask the broker to keep the message, and give it to everybody who subscribes later. An empty
+    /// payload removes the one it kept.
+    pub retain: bool = false,
+    pub properties: Properties = Properties {},
+}
+```
+
+Options for publishing.
+
+## Will
+
+```rust
+@derive(Eq)
+pub struct Will {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: QoS = .AtMostOnce,
+    pub retain: bool = false,
+    pub properties: Properties = Properties {},
+    /// Seconds to wait before publishing it, in case the client comes back. MQTT 5 only.
+    pub delay_interval: u32 = 0,
+}
+```
+
+A message the broker publishes for you when the connection ends without a goodbye.
+
+## RetainHandling
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum RetainHandling {
+    /// All that match.
+    SendOnSubscribe,
+    /// All that match, unless the subscription existed already.
+    SendOnNewSubscribe,
+    DoNotSend,
+}
+```
+
+Which kept messages a new subscription brings.
+
+## SubscribeOptions
+
+```rust
+@derive(Copy, Eq, Show)
+pub struct SubscribeOptions {
+    /// Leave out messages this client published itself.
+    pub no_local: bool = false,
+    /// Keep the `retain` flag as the publisher set it.
+    pub retain_as_published: bool = false,
+    pub retain_handling: RetainHandling = .SendOnSubscribe,
+    /// A number the broker puts on every message this subscription matches.
+    pub subscription_identifier: Option<u32> = .None,
+}
+```
+
+Options for subscribing that only MQTT 5 has.
+
+## Subscription
+
+```rust
+@derive(Eq, Show)
+pub struct Subscription {
+    /// A topic, or a pattern with `+` for one level and `#` for the rest.
+    pub filter: str,
+    pub qos: QoS = .AtMostOnce,
+    pub options: SubscribeOptions = SubscribeOptions {},
+}
+```
+
+One subscription.
+
+## Version
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum Version { V3_1_1, V5 }
+```
+
+The version of the protocol to speak.
+
+## QoS.value
+
+```rust
+pub fn QoS.value(q: QoS) -> u8
+```
+
+## QoS.from_value
+
+```rust
+pub fn QoS.from_value(value: u8) -> Option<QoS>
+```
+
+`.None` for 3 and up, which don't exist.
+
+## QoS
+
+```rust
+@derive(Copy, Eq, Ord, Show)
+pub enum QoS {
+    /// 0: sent once, and lost if the connection breaks.
+    AtMostOnce,
+    /// 1: repeated until acknowledged, so it can arrive twice.
+    AtLeastOnce,
+    /// 2: arrives once, for two round trips.
+    ExactlyOnce,
+}
+```
+
+How hard client and broker try to deliver a message.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/reasoncode.html
+
+# ReasonCode
+
+```rust
+@derive(Copy, Eq)
+pub enum ReasonCode {
+    Success,
+    GrantedQos1,
+    GrantedQos2,
+    DisconnectWithWill,
+    NoMatchingSubscribers,
+    NoSubscriptionExisted,
+    ContinueAuthentication,
+    ReAuthenticate,
+    UnspecifiedError,
+    MalformedPacket,
+    ProtocolError,
+    ImplementationSpecificError,
+    UnsupportedProtocolVersion,
+    ClientIdentifierNotValid,
+    BadUserNameOrPassword,
+    NotAuthorized,
+    ServerUnavailable,
+    ServerBusy,
+    Banned,
+    ServerShuttingDown,
+    BadAuthenticationMethod,
+    KeepAliveTimeout,
+    SessionTakenOver,
+    TopicFilterInvalid,
+    TopicNameInvalid,
+    PacketIdentifierInUse,
+    PacketIdentifierNotFound,
+    ReceiveMaximumExceeded,
+    TopicAliasInvalid,
+    PacketTooLarge,
+    MessageRateTooHigh,
+    QuotaExceeded,
+    AdministrativeAction,
+    PayloadFormatInvalid,
+    RetainNotSupported,
+    QosNotSupported,
+    UseAnotherServer,
+    ServerMoved,
+    SharedSubscriptionsNotSupported,
+    ConnectionRateExceeded,
+    MaximumConnectTime,
+    SubscriptionIdentifiersNotSupported,
+    WildcardSubscriptionsNotSupported,
+    /// A code the specification doesn't define.
+    Other(u8),
+}
+```
+
+Why a broker accepted or refused something, with the names of the MQTT 5 specification.
+
+MQTT 3.1.1 has fewer codes. They are translated to the closest one here.
+
+## ReasonCode.from_value
+
+```rust
+pub fn ReasonCode.from_value(value: u8) -> ReasonCode
+```
+
+The code for a byte from the network.
+
+## ReasonCode.value
+
+```rust
+pub fn ReasonCode.value(r: ReasonCode) -> u8
+```
+
+The number the specification gives it, such as 0x87 for `NotAuthorized`.
+
+## ReasonCode.is_error
+
+```rust
+pub fn ReasonCode.is_error(r: ReasonCode) -> bool
+```
+
+True for 0x80 and up, which the specification keeps for failures.
+
+---
+
+Source: https://infinitytmbots.github.io/mqtt.blood/reference/package.html
+
+# Package
+
+## Io
+
+```rust
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+```
+
+Everything a client may use. Write `needs { mqtt.Io }` on functions that use one.
+
+`std.sys.Host` provides all of it.

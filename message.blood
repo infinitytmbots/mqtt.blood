@@ -1,0 +1,138 @@
+/// Messages, and the options for sending and receiving them.
+namespace mqtt
+
+/// How hard client and broker try to deliver a message.
+@derive(Copy, Eq, Ord, Show)
+pub enum QoS {
+    /// 0: sent once, and lost if the connection breaks.
+    AtMostOnce,
+    /// 1: repeated until acknowledged, so it can arrive twice.
+    AtLeastOnce,
+    /// 2: arrives once, for two round trips.
+    ExactlyOnce,
+}
+
+pub fn QoS.value(q: QoS) -> u8 {
+    match q {
+        .AtMostOnce => 0,
+        .AtLeastOnce => 1,
+        .ExactlyOnce => 2,
+    }
+}
+
+/// `.None` for 3 and up, which don't exist.
+pub fn QoS.from_value(value: u8) -> Option<QoS> {
+    match value {
+        0 => .Some(.AtMostOnce),
+        1 => .Some(.AtLeastOnce),
+        2 => .Some(.ExactlyOnce),
+        _ => .None,
+    }
+}
+
+/// A name and a value of your own, carried along with a message. Names may repeat.
+@derive(Eq, Show)
+pub struct UserProperty {
+    pub name: str,
+    pub value: str,
+}
+
+/// What MQTT 5 can say about a message, with the specification's names.
+///
+/// Leave it empty with MQTT 3.1.1, which can't carry any of it.
+@derive(Eq, Show)
+pub struct Properties {
+    /// The payload is UTF-8 text.
+    pub payload_format_indicator: bool = false,
+    /// Seconds after which the broker drops the message if it couldn't deliver it.
+    pub message_expiry_interval: Option<u32> = .None,
+    /// What the payload is, such as `application/json`.
+    pub content_type: Option<str> = .None,
+    /// Where to send an answer.
+    pub response_topic: Option<str> = .None,
+    /// Lets the sender of a request recognise the answer.
+    pub correlation_data: Option<Vec<u8>> = .None,
+    pub user_properties: Vec<UserProperty> = [],
+    /// The identifiers of the subscriptions that matched. Only on messages you receive.
+    pub subscription_identifiers: Vec<u32> = [],
+}
+
+/// A message from the broker.
+@derive(Eq)
+pub struct Message {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: QoS = .AtMostOnce,
+    /// The broker had kept this message, and sends it because you subscribed.
+    pub retain: bool = false,
+    /// The broker sent it before, but can't tell if it arrived.
+    pub duplicate: bool = false,
+    pub properties: Properties = Properties {},
+    /// Names this delivery, for [[Client.ack]]. 0 if there is nothing to acknowledge.
+    pub delivery: u64 = 0,
+}
+
+/// The payload as text.
+pub fn Message.text(m: Message) -> str fails { std.Malformed } { std.bytes.to_str(m.payload)? }
+
+/// Leaves the payload out, because logs aren't the place for it.
+impl std.Show for Message {
+    fn show(m: Self, mut out: str) { out.push("Message { topic: \"${m.topic}\", payload: ${m.payload.len()} bytes, qos: ${m.qos}, retain: ${m.retain} }") }
+}
+
+/// Options for publishing.
+@derive(Eq, Show)
+pub struct PublishOptions {
+    pub qos: QoS = .AtMostOnce,
+    /// Ask the broker to keep the message, and give it to everybody who subscribes later. An empty
+    /// payload removes the one it kept.
+    pub retain: bool = false,
+    pub properties: Properties = Properties {},
+}
+
+/// A message the broker publishes for you when the connection ends without a goodbye.
+@derive(Eq)
+pub struct Will {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: QoS = .AtMostOnce,
+    pub retain: bool = false,
+    pub properties: Properties = Properties {},
+    /// Seconds to wait before publishing it, in case the client comes back. MQTT 5 only.
+    pub delay_interval: u32 = 0,
+}
+
+/// Which kept messages a new subscription brings.
+@derive(Copy, Eq, Show)
+pub enum RetainHandling {
+    /// All that match.
+    SendOnSubscribe,
+    /// All that match, unless the subscription existed already.
+    SendOnNewSubscribe,
+    DoNotSend,
+}
+
+/// Options for subscribing that only MQTT 5 has.
+@derive(Copy, Eq, Show)
+pub struct SubscribeOptions {
+    /// Leave out messages this client published itself.
+    pub no_local: bool = false,
+    /// Keep the `retain` flag as the publisher set it.
+    pub retain_as_published: bool = false,
+    pub retain_handling: RetainHandling = .SendOnSubscribe,
+    /// A number the broker puts on every message this subscription matches.
+    pub subscription_identifier: Option<u32> = .None,
+}
+
+/// One subscription.
+@derive(Eq, Show)
+pub struct Subscription {
+    /// A topic, or a pattern with `+` for one level and `#` for the rest.
+    pub filter: str,
+    pub qos: QoS = .AtMostOnce,
+    pub options: SubscribeOptions = SubscribeOptions {},
+}
+
+/// The version of the protocol to speak.
+@derive(Copy, Eq, Show)
+pub enum Version { V3_1_1, V5 }

@@ -1,0 +1,64 @@
+/// Prints one JSON line per workload. See ../README.md.
+namespace bench
+
+priv const PAYLOAD_LEN: u64 = 100
+
+priv fn publish_all(client: mqtt.Client, topic: str, count: u64, qos: mqtt.QoS) needs { mqtt.Io } fails { mqtt.Error } {
+    let payload = "x".repeat(PAYLOAD_LEN)
+    let options = mqtt.PublishOptions { qos }
+    for _ in 0..count { client.publish_via_queue(topic, payload, options)? }
+    client.flush()?
+    // The broker has read everything before this once it answers.
+    client.publish("bench/end", "x", mqtt.PublishOptions { qos: .AtLeastOnce })?
+}
+
+priv fn receive_all(client: mqtt.Client, count: u64) needs { mqtt.Io } fails { mqtt.Error } { for _ in 0..count { let _ = client.recv()? } }
+
+/// Publishes next to a task that receives, as the documentation recommends.
+priv fn publish_served(client: mqtt.Client, topic: str, count: u64, qos: mqtt.QoS) needs { mqtt.Io, std.tasks.Tasks } fails { mqtt.Error } {
+    let done = std.sync.Atomic.new(false)
+    let _ = all {
+        {
+            publish_all(client, topic, count, qos)?
+            done.store(true, .Release)
+        },
+        { while !done.load(.Acquire) { let _ = client.recv_timeout(20)? } },
+    }
+    let _ = std.sync.Atomic.into_inner(move done)
+}
+
+priv fn report(client: str, name: str, count: u64, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"client\":\"$client\",\"workload\":\"$name\",\"per_second\":${count * 1_000_000_000 / ns}}\n")?
+}
+
+priv fn run(url: str) needs { mqtt.Io, std.sys.Stdio, std.tasks.Tasks } fails { mqtt.Error, std.sys.IoError } {
+    let client = mqtt.Client.connect(url)?
+    defer client.close()
+    for (name, count, qos) in [("publish QoS 0", 200_000u64, mqtt.QoS.AtMostOnce), ("publish QoS 1", 100_000, .AtLeastOnce), ("publish QoS 2", 50_000, .ExactlyOnce)] {
+        let started = std.sys.Clock.now()
+        publish_served(client, "bench/none", count, qos)?
+        report("mqtt.blood", name, count, std.sys.Clock.now() - started)?
+        started = std.sys.Clock.now()
+        publish_all(client, "bench/none", count, qos)?
+        report("mqtt.blood, one task", name, count, std.sys.Clock.now() - started)?
+    }
+    let source = mqtt.Client.connect(url)?
+    defer source.close()
+    let _ = client.subscribe("bench/in", .AtLeastOnce)?
+    let count: u64 = 100_000
+    let started = std.sys.Clock.now()
+    let _ = all { publish_served(source, "bench/in", count, .AtLeastOnce)?, receive_all(client, count)? }
+    report("mqtt.blood", "receive QoS 1", count, std.sys.Clock.now() - started)?
+    let times: Vec<u64> = []
+    for _ in 0..5_000 {
+        let at = std.sys.Clock.now()
+        client.publish("bench/none", "x", mqtt.PublishOptions { qos: .AtLeastOnce })?
+        times.push(std.sys.Clock.now() - at)
+    }
+    times.sort()
+    std.sys.Stdio.write_out("{\"client\":\"mqtt.blood\",\"workload\":\"latency QoS 1\",\"p50_us\":${times[2_500] / 1_000},\"p99_us\":${times[4_950] / 1_000}}\n")?
+}
+
+pub fn main() -> () fails { mqtt.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.sys.Env.var("MQTT_BENCH_URL") ?? "mqtt://127.0.0.1:38873")? }
+}

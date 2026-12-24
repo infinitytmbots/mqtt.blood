@@ -1,0 +1,174 @@
+/// The client on real sockets, against brokers that misbehave.
+namespace mqtt
+
+priv const ACCEPTED: [u8; 5] = [0x20, 3, 0, 0, 0]
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 5 })? }
+
+priv fn local(port: u16) -> Config { Config { host: "127.0.0.1", port, connect_timeout_ms: 300, timeout_ms: 1_000, reconnect_min_ms: 1, reconnect_max_ms: 5 } }
+
+/// Reads until `end` bytes came, or the other side closed.
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, end: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while into.len() < end { if std.sys.Net.recv_upto(fd, mut into, 65_536)? == 0 { break } }
+}
+
+/// Answers one connection with `answers`, one after each thing it hears, then waits for the end.
+priv fn play(listener: std.os.Fd, answers: Vec<Vec<u8>>) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let heard = std.bytes.Bytes.new()
+    for answer in answers {
+        read_some(fd, mut heard, heard.len() + 1)?
+        std.sys.Net.send(fd, answer)?
+    }
+    read_some(fd, mut heard, std.u64.MAX) ?? ()
+    heard
+}
+
+/// Why connecting fails, if it does.
+priv fn refusal(config: Config) -> Option<Error> needs { Io } {
+    match (try Client.connect_with(config)) {
+        .Ok(client) => {
+            client.close()
+            Option<Error>.None
+        },
+        .Err(e) => Option<Error>.Some(e),
+    }
+}
+
+/// What connecting to a broker that plays `answers` fails with.
+priv fn connect_failure(answers: Vec<Vec<u8>>) -> Option<Error> needs { Io, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = local(std.sys.Net.local_port(listener)?)
+    scope {
+        let broker = fork { play(listener, answers)? }
+        let e = refusal(config)
+        let _ = std.tasks.Task.join(move broker)
+        e
+    }
+}
+
+test "a broker that is silent, talks nonsense, or refuses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert connect_failure([])? is .Some(.Timeout { sent: false, .. })
+        assert connect_failure([std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n")])? is .Some(.Protocol(_))
+        assert connect_failure([[0x20u8, 3, 0, 0x87, 0]])? is .Some(.ConnectionRefused { reason: .NotAuthorized, .. })
+        // A length that promises more than the limit is refused at once, not collected.
+        assert connect_failure([[0x30u8, 0xff, 0xff, 0xff, 0x7f]])? is .Some(.Protocol(_))
+        assert refusal(local(1)) is .Some(.Network { .. })
+    }
+}
+
+test "a broker that is gone, or whose first address doesn't answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = local(std.sys.Net.local_port(listener)?)
+        config.host = "broker.test"
+        config.connect_timeout_ms = 1_000
+        assert refusal(config) is .Some(.Network { .. })
+        // 192.0.2.1 is reserved for examples: nobody answers there.
+        std.sys.DnsTable.set("broker.test", ["192.0.2.1", "127.0.0.1"])
+        scope {
+            let broker = fork { play(listener, [ACCEPTED.to_vec()])? }
+            let e = refusal(config)
+            let played = std.tasks.Task.join(move broker)
+            assert played is .Ok(_) && e is .None
+        }
+    }
+}
+
+test "a broker that breaks the rules hears why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = local(std.sys.Net.local_port(listener)?)
+        config.reconnect = false
+        scope {
+            // A message with QoS 3, right after the connection was accepted.
+            let bad: Vec<u8> = ACCEPTED.to_vec()
+            bad.push_bytes([0x36u8, 6, 0, 1, 'a', 0, 1, 0])
+            let broker = fork { play(listener, [bad.clone()])? }
+            match (try Client.connect_with(config)) {
+                .Ok(c) => {
+                    let e = try c.recv()
+                    c.close()
+                    assert e is .Err(.Protocol(_))
+                },
+                .Err(e) => assert e is .Protocol(_),
+            }
+            let heard = std.tasks.Task.join(move broker)?
+            // DISCONNECT with 0x82, protocol error.
+            let n = heard.len()
+            assert heard.view_range(n - 3, n) == [0xe0u8, 1, 0x82]
+        }
+    }
+}
+
+test "a WebSocket carries MQTT, and pings are answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = local(std.sys.Net.local_port(listener)?)
+        config.transport = .WebSocket
+        scope {
+            let broker = fork {
+                let fd = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                let heard = std.bytes.Bytes.new()
+                read_some(fd, mut heard, 1)?
+                let request = heard.to_str() ?? ""
+                let at = request.find("Sec-WebSocket-Key: ") ?? 0
+                let key: str = request[at + 19..at + 43]
+                std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${internal.accept_key(key)}\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n")?
+                heard.clear()
+                read_some(fd, mut heard, 1)?
+                heard.clear()
+                std.sys.Net.send(fd, [0x82u8, 5, 0x20, 3, 0, 0, 0, 0x89, 2, 'h', 'i'])?
+                // A PONG with the same two bytes, masked.
+                read_some(fd, mut heard, 8)?
+                let b = heard.view_of()
+                b[0] == 0x8a && b[1] == 0x82 && (b[6] ^ b[2]) == 'h' && (b[7] ^ b[3]) == 'i'
+            }
+            let connected = match (try Client.connect_with(config)) {
+                .Ok(client) => {
+                    let _ = try client.recv_timeout(100)
+                    client.close()
+                    true
+                },
+                .Err(_) => false,
+            }
+            let answered = std.tasks.Task.join(move broker)
+            assert connected && answered is .Ok(true)
+        }
+    }
+}
+
+test "when the serving task leaves, another takes over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = Fake.new()?
+        defer fake.close()
+        let client = fake.client()
+        let _ = client.subscribe("a", .AtMostOnce)?
+        scope {
+            // The first one serves until its time is up. The second one is parked by then.
+            let first = fork { client.recv_timeout(100)? }
+            let limit = std.sys.Clock.now() + 100 * MS
+            while std.sync.Shared.with_mutex(client.state, { mut s => s.link is .Some(_) }) && std.sys.Clock.now() < limit { }
+            let second = fork { client.recv_timeout(3_000)? }
+            let early = std.tasks.Task.join(move first)
+            let started = std.sys.Clock.now()
+            fake.publish("a", "1")
+            let late = std.tasks.Task.join(move second)
+            assert late is .Ok(.Some(_)) && early is .Ok(.None) && std.sys.Clock.now() - started < 1_000_000_000
+        }
+    }
+}
+
+test "which failures end the client for good" {
+    for reason in [ReasonCode.BadUserNameOrPassword, .NotAuthorized, .Banned, .ClientIdentifierNotValid, .UnsupportedProtocolVersion] { assert is_final(.ConnectionRefused { reason, message: "" }) }
+    for reason in [ReasonCode.ServerUnavailable, .ServerBusy, .QuotaExceeded, .ConnectionRateExceeded, .UnspecifiedError] { assert !is_final(.ConnectionRefused { reason, message: "" }) }
+    assert is_final(.Disconnected { reason: .SessionTakenOver, message: "" }) && !is_final(.Disconnected { reason: .ServerShuttingDown, message: "" })
+    assert !is_final(.Network { address: "", reason: "", sent: false }) && !is_final(.Protocol("")) && !is_final(.Tls { address: "", reason: "" })
+}
