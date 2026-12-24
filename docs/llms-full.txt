@@ -4,7 +4,7 @@
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/
+Source: https://mqtt.bloodpkgs.org/
 
 # mqtt
 
@@ -68,17 +68,17 @@ It prints `home/kitchen/temperature: 21.5`.
 
 ## Where next
 
-- [Connect](https://infinitytmbots.github.io/mqtt.blood/connect.html): URLs, TLS, logins, sessions, wills and reconnecting
-- [Publish](https://infinitytmbots.github.io/mqtt.blood/publish.html): QoS, retained messages, many messages at once
-- [Receive](https://infinitytmbots.github.io/mqtt.blood/receive.html): wildcards, shared subscriptions, acknowledging
-- [Errors](https://infinitytmbots.github.io/mqtt.blood/errors.html)
-- [Testing](https://infinitytmbots.github.io/mqtt.blood/testing.html): test your app without a broker
-- [Security and limits](https://infinitytmbots.github.io/mqtt.blood/security-and-limits.html): read this before you deploy
-- [Reference](https://infinitytmbots.github.io/mqtt.blood/reference/): every public function and type
+- [Connect](https://mqtt.bloodpkgs.org/connect.html): URLs, TLS, logins, sessions, wills and reconnecting
+- [Publish](https://mqtt.bloodpkgs.org/publish.html): QoS, retained messages, many messages at once
+- [Receive](https://mqtt.bloodpkgs.org/receive.html): wildcards, shared subscriptions, acknowledging
+- [Errors](https://mqtt.bloodpkgs.org/errors.html)
+- [Testing](https://mqtt.bloodpkgs.org/testing.html): test your app without a broker
+- [Security and limits](https://mqtt.bloodpkgs.org/security-and-limits.html): read this before you deploy
+- [Reference](https://mqtt.bloodpkgs.org/reference/): every public function and type
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/connect.html
+Source: https://mqtt.bloodpkgs.org/connect.html
 
 # Connect
 
@@ -91,7 +91,7 @@ Source: https://infinitytmbots.github.io/mqtt.blood/connect.html
 | `ws://` | 80 | WebSocket, plain text. The path is often `/mqtt` |
 | `wss://` | 443 | WebSocket with TLS |
 
-A login goes in front of the host: `mqtts://user:password@broker.example.com`. Write special characters percent-encoded, such as `%40` for `@`. All other settings are fields of [`Config`](https://infinitytmbots.github.io/mqtt.blood/reference/config.html):
+A login goes in front of the host: `mqtts://user:password@broker.example.com`. Write special characters percent-encoded, such as `%40` for `@`. All other settings are fields of [`Config`](https://mqtt.bloodpkgs.org/reference/config.html):
 
 ```rust
 fn connect_device(url: str, id: str) -> mqtt.Client needs { mqtt.Io } fails { mqtt.Error } {
@@ -132,7 +132,7 @@ Calls drive network progress. Keep one task in `recv` for subscriptions. A publi
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/publish.html
+Source: https://mqtt.bloodpkgs.org/publish.html
 
 # Publish
 
@@ -148,7 +148,7 @@ fn switch_lamp(client: mqtt.Client, on: bool) needs { mqtt.Io } fails { mqtt.Err
 |---|---|---|
 | `.AtMostOnce` | the message is written | it may be lost |
 | `.AtLeastOnce` | the broker acknowledged it | it is sent again, and can arrive twice |
-| `.ExactlyOnce` | the broker sent PUBCOMP | resumes with a [kept session](https://infinitytmbots.github.io/mqtt.blood/connect.html#sessions), otherwise the [outcome is unknown](https://infinitytmbots.github.io/mqtt.blood/errors.html#did-it-arrive) |
+| `.ExactlyOnce` | the broker sent PUBCOMP | resumes with a [kept session](https://mqtt.bloodpkgs.org/connect.html#sessions), otherwise the [outcome is unknown](https://mqtt.bloodpkgs.org/errors.html#did-it-arrive) |
 
 ## Many messages
 
@@ -195,7 +195,7 @@ Time that a message with `message_expiry_interval` spends waiting in the client 
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/receive.html
+Source: https://mqtt.bloodpkgs.org/receive.html
 
 # Receive
 
@@ -233,7 +233,7 @@ fn store_all(client: mqtt.Client, store: (str) -> bool) needs { mqtt.Io } fails 
 }
 ```
 
-Workers can finish in any order. The client sends PUBACKs in QoS 1 arrival order and PUBRECs in QoS 2 arrival order. A failed handler that skips `ack` holds up later acknowledgements at that QoS. Retry the work or stop processing and recover with a [kept session](https://infinitytmbots.github.io/mqtt.blood/connect.html#sessions). Stale, repeated and foreign acknowledgements have no effect.
+Workers can finish in any order. The client sends PUBACKs in QoS 1 arrival order and PUBRECs in QoS 2 arrival order. A failed handler that skips `ack` holds up later acknowledgements at that QoS. Retry the work or stop processing and recover with a [kept session](https://mqtt.bloodpkgs.org/connect.html#sessions). Stale, repeated and foreign acknowledgements have no effect.
 
 ## When messages come too fast
 
@@ -243,7 +243,7 @@ The limit applies on MQTT 3.1.1 and 5, even when earlier sessions still have buf
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/errors.html
+Source: https://mqtt.bloodpkgs.org/errors.html
 
 # Errors
 
@@ -285,7 +285,7 @@ With `reconnect` on, recoverable operations continue on the next connection, sub
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/testing.html
+Source: https://mqtt.bloodpkgs.org/testing.html
 
 # Test your app without a broker
 
@@ -335,7 +335,7 @@ test "a lost connection goes unnoticed" {
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/security-and-limits.html
+Source: https://mqtt.bloodpkgs.org/security-and-limits.html
 
 # Security and limits
 
@@ -365,7 +365,7 @@ Please report vulnerabilities [privately](https://github.com/infinitytmbots/mqtt
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/client.html
+Source: https://mqtt.bloodpkgs.org/reference/client.html
 
 # Client
 
@@ -390,7 +390,7 @@ while true {
 ```
 
 There is no hidden thread. The network is served while a call waits, for all tasks at once, so
-some task should be in [`Client.recv`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-recv) most of the time. A client that nobody calls for longer
+some task should be in [`Client.recv`](https://mqtt.bloodpkgs.org/reference/client.html#client-recv) most of the time. A client that nobody calls for longer
 than `keep_alive` loses its connection, and opens a new one at the next call.
 
 ## Client.connect
@@ -399,7 +399,7 @@ than `keep_alive` loses its connection, and opens a new one at the next call.
 pub fn Client.connect(url: str) -> Client needs { Io } fails { Error }
 ```
 
-Connects with a URL such as `mqtt://localhost:1883`. See [`Client.connect_with`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-connect-with).
+Connects with a URL such as `mqtt://localhost:1883`. See [`Client.connect_with`](https://mqtt.bloodpkgs.org/reference/client.html#client-connect-with).
 
 ## Client.connect_with
 
@@ -418,7 +418,7 @@ pub fn Client.run(c: Client) needs { Io } fails { Error }
 
 Keeps the connection alive and handles reconnects without taking messages. Useful in a
 separate task for a publisher that can sit idle. Cancel that task before closing the client.
-For a subscriber, keep calling [`Client.recv`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-recv) to drain the bounded inbox.
+For a subscriber, keep calling [`Client.recv`](https://mqtt.bloodpkgs.org/reference/client.html#client-recv) to drain the bounded inbox.
 
 ## Client.publish
 
@@ -430,7 +430,7 @@ Waits for a local write for QoS 0, PUBACK for QoS 1 or PUBCOMP for QoS 2.
 `payload` can be text or bytes.
 
 A lost session before PUBCOMP leaves a QoS 2 publish with an unknown outcome, even after
-PUBREC. Check [`Error.is_outcome_unknown`](https://infinitytmbots.github.io/mqtt.blood/reference/error.html#error-is-outcome-unknown) before retrying.
+PUBREC. Check [`Error.is_outcome_unknown`](https://mqtt.bloodpkgs.org/reference/error.html#error-is-outcome-unknown) before retrying.
 
 ```rust
 client.publish("home/lamp", "on")?
@@ -445,7 +445,7 @@ pub fn Client.publish_via_queue(c: Client, topic: str, payload: [u8], options: P
 
 Queues a message, and waits only if `send_queue` messages are waiting already.
 
-Call [`Client.flush`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-flush) to wait for completion and check for failures.
+Call [`Client.flush`](https://mqtt.bloodpkgs.org/reference/client.html#client-flush) to wait for completion and check for failures.
 
 ```rust
 for reading in readings { client.publish_via_queue("readings", reading, options)? }
@@ -458,7 +458,7 @@ client.flush()?
 pub fn Client.try_publish(c: Client, topic: str, payload: [u8], options: PublishOptions = PublishOptions {}) needs { Io } fails { Error }
 ```
 
-Like [`Client.publish_via_queue`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-publish-via-queue), but fails with `Error.QueueFull` instead of waiting.
+Like [`Client.publish_via_queue`](https://mqtt.bloodpkgs.org/reference/client.html#client-publish-via-queue), but fails with `Error.QueueFull` instead of waiting.
 
 ## Client.flush
 
@@ -466,7 +466,7 @@ Like [`Client.publish_via_queue`](https://infinitytmbots.github.io/mqtt.blood/re
 pub fn Client.flush(c: Client) needs { Io } fails { Error }
 ```
 
-Waits for earlier messages to finish with the same guarantees as [`Client.publish`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-publish).
+Waits for earlier messages to finish with the same guarantees as [`Client.publish`](https://mqtt.bloodpkgs.org/reference/client.html#client-publish).
 Reports the first pending queue failure once, including an interrupted QoS 0 write.
 
 ## Client.subscribe
@@ -543,7 +543,7 @@ pub fn Client.close(move c: Client) needs { Io }
 
 Says goodbye to the broker and closes the connection. The broker doesn't publish the will.
 
-Messages that weren't acknowledged are given up: call [`Client.flush`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client-flush) first if they matter.
+Messages that weren't acknowledged are given up: call [`Client.flush`](https://mqtt.bloodpkgs.org/reference/client.html#client-flush) first if they matter.
 
 ## Status
 
@@ -566,7 +566,7 @@ How the client is doing.
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/config.html
+Source: https://mqtt.bloodpkgs.org/reference/config.html
 
 # Config
 
@@ -624,7 +624,7 @@ pub struct Config {
 }
 ```
 
-Everything a [`Client`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client) can be told. Every field but `host` has a default.
+Everything a [`Client`](https://mqtt.bloodpkgs.org/reference/client.html#client) can be told. Every field but `host` has a default.
 
 ## Config.from_url
 
@@ -665,7 +665,7 @@ How to reach the broker.
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/error.html
+Source: https://mqtt.bloodpkgs.org/reference/error.html
 
 # Error
 
@@ -721,7 +721,7 @@ The broker's reason code, if it gave one.
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/fake.html
+Source: https://mqtt.bloodpkgs.org/reference/fake.html
 
 # Fake
 
@@ -733,7 +733,7 @@ pub struct Fake {
 
 A small broker inside the test. It needs no network and no other program.
 
-Your code gets a real [`Client`](https://infinitytmbots.github.io/mqtt.blood/reference/client.html#client), so acknowledgements, queues and reconnecting behave as they do
+Your code gets a real [`Client`](https://mqtt.bloodpkgs.org/reference/client.html#client), so acknowledgements, queues and reconnecting behave as they do
 in production. The fake passes messages on to matching subscriptions, but doesn't keep retained
 messages or sessions.
 
@@ -759,7 +759,7 @@ Starts a fake broker, with a client that is connected to it.
 pub fn Fake.with_config(config: Config) -> Fake needs { Io } fails { Error }
 ```
 
-Like [`Fake.new`](https://infinitytmbots.github.io/mqtt.blood/reference/fake.html#fake-new), with your own settings. Where they say to connect to is ignored.
+Like [`Fake.new`](https://mqtt.bloodpkgs.org/reference/fake.html#fake-new), with your own settings. Where they say to connect to is ignored.
 
 ## Fake.client
 
@@ -818,7 +818,7 @@ pub fn Fake.close(move f: Fake) needs { Io }
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/message.html
+Source: https://mqtt.bloodpkgs.org/reference/message.html
 
 # Message
 
@@ -1004,7 +1004,7 @@ How hard client and broker try to deliver a message.
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/reasoncode.html
+Source: https://mqtt.bloodpkgs.org/reference/reasoncode.html
 
 # ReasonCode
 
@@ -1089,7 +1089,7 @@ True for 0x80 and up, which the specification keeps for failures.
 
 ---
 
-Source: https://infinitytmbots.github.io/mqtt.blood/reference/package.html
+Source: https://mqtt.bloodpkgs.org/reference/package.html
 
 # Package
 

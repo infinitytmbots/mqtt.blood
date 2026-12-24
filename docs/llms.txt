@@ -2,25 +2,25 @@
 
 > mqtt is an MQTT 5.0 and 3.1.1 client for the Blood programming language, with QoS 0 to 2, automatic reconnecting, TLS and WebSocket.
 
-Everything in one file: https://infinitytmbots.github.io/mqtt.blood/llms-full.txt
+Everything in one file: https://mqtt.bloodpkgs.org/llms-full.txt
 
 ## Guides
 
-- [Get started](https://infinitytmbots.github.io/mqtt.blood/): Install the MQTT client for the Blood programming language, connect to a broker, and publish and receive your first message.
-- [Connect](https://infinitytmbots.github.io/mqtt.blood/connect.html): Connect Blood to an MQTT broker: URLs, TLS, WebSocket, logins, sessions, wills, keep-alive and automatic reconnecting.
-- [Publish](https://infinitytmbots.github.io/mqtt.blood/publish.html): Publish MQTT messages from Blood: QoS 0, 1 and 2, retained messages, properties, request and response, and many messages at once.
-- [Receive](https://infinitytmbots.github.io/mqtt.blood/receive.html): Subscribe to MQTT topics from Blood: wildcards, shared subscriptions, retained messages, manual acknowledgements and flow control.
-- [Errors](https://infinitytmbots.github.io/mqtt.blood/errors.html): What each mqtt.Error means in Blood, how to tell whether a message arrived, and which errors end the client.
-- [Testing](https://infinitytmbots.github.io/mqtt.blood/testing.html): Test Blood code that uses MQTT without a broker: mqtt.Fake passes messages on, records what was published and breaks connections.
-- [Security and limits](https://infinitytmbots.github.io/mqtt.blood/security-and-limits.html): Security advice for the Blood MQTT client, and what it does not support yet: TLS 1.2, client certificates, messages on disk and more.
+- [Get started](https://mqtt.bloodpkgs.org/): Install the MQTT client for the Blood programming language, connect to a broker, and publish and receive your first message.
+- [Connect](https://mqtt.bloodpkgs.org/connect.html): Connect Blood to an MQTT broker: URLs, TLS, WebSocket, logins, sessions, wills, keep-alive and automatic reconnecting.
+- [Publish](https://mqtt.bloodpkgs.org/publish.html): Publish MQTT messages from Blood: QoS 0, 1 and 2, retained messages, properties, request and response, and many messages at once.
+- [Receive](https://mqtt.bloodpkgs.org/receive.html): Subscribe to MQTT topics from Blood: wildcards, shared subscriptions, retained messages, manual acknowledgements and flow control.
+- [Errors](https://mqtt.bloodpkgs.org/errors.html): What each mqtt.Error means in Blood, how to tell whether a message arrived, and which errors end the client.
+- [Testing](https://mqtt.bloodpkgs.org/testing.html): Test Blood code that uses MQTT without a broker: mqtt.Fake passes messages on, records what was published and breaks connections.
+- [Security and limits](https://mqtt.bloodpkgs.org/security-and-limits.html): Security advice for the Blood MQTT client, and what it does not support yet: TLS 1.2, client certificates, messages on disk and more.
 
 ## Reference
 
-- [Reference](https://infinitytmbots.github.io/mqtt.blood/reference/): Every public function and type of mqtt for the Blood programming language.
-- [Client](https://infinitytmbots.github.io/mqtt.blood/reference/client.html): mqtt.Client in Blood: a connection to a broker, which comes back by itself when it breaks.
-- [Config](https://infinitytmbots.github.io/mqtt.blood/reference/config.html): mqtt.Config in Blood: everything a Client can be told.
-- [Error](https://infinitytmbots.github.io/mqtt.blood/reference/error.html): mqtt.Error in Blood: every failure in this package.
-- [Fake](https://infinitytmbots.github.io/mqtt.blood/reference/fake.html): mqtt.Fake in Blood: a small broker inside the test.
-- [Message](https://infinitytmbots.github.io/mqtt.blood/reference/message.html): mqtt.Message in Blood: a message from the broker.
-- [ReasonCode](https://infinitytmbots.github.io/mqtt.blood/reference/reasoncode.html): mqtt.ReasonCode in Blood: why a broker accepted or refused something, with the names of the MQTT 5 specification.
-- [Package](https://infinitytmbots.github.io/mqtt.blood/reference/package.html): Reference for mqtt in Blood: Io.
+- [Reference](https://mqtt.bloodpkgs.org/reference/): Every public function and type of mqtt for the Blood programming language.
+- [Client](https://mqtt.bloodpkgs.org/reference/client.html): mqtt.Client in Blood: a connection to a broker, which comes back by itself when it breaks.
+- [Config](https://mqtt.bloodpkgs.org/reference/config.html): mqtt.Config in Blood: everything a Client can be told.
+- [Error](https://mqtt.bloodpkgs.org/reference/error.html): mqtt.Error in Blood: every failure in this package.
+- [Fake](https://mqtt.bloodpkgs.org/reference/fake.html): mqtt.Fake in Blood: a small broker inside the test.
+- [Message](https://mqtt.bloodpkgs.org/reference/message.html): mqtt.Message in Blood: a message from the broker.
+- [ReasonCode](https://mqtt.bloodpkgs.org/reference/reasoncode.html): mqtt.ReasonCode in Blood: why a broker accepted or refused something, with the names of the MQTT 5 specification.
+- [Package](https://mqtt.bloodpkgs.org/reference/package.html): Reference for mqtt in Blood: Io.

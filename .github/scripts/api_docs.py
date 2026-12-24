@@ -137,7 +137,7 @@ def summary(name, found):
 def for_agents(pages):
     """llms.txt and llms-full.txt, from the guides and the given reference pages."""
     config = (ROOT / "docs" / "_config.yml").read_text()
-    setting = lambda key: re.search(rf'^{key}: "?([^"\n]+)"?$', config, re.M)[1]
+    setting = lambda key: re.search(rf'^{key}: "?([^"\n]*)"?$', config, re.M)[1]
     site = setting("url") + setting("baseurl")
     found = []
     for name, text in [(p.name, p.read_text()) for p in (ROOT / "docs").glob("*.md")] + [(f"reference/{n}", t) for n, t in pages.items()]:
