@@ -11,7 +11,7 @@ An MQTT client for the [Blood](https://github.com/anomalyco/blood) programming l
 
 {: .warning }
 > Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which `mqtts://` and `wss://` rely on, are unaudited.
-> This version is built and tested with Blood 0.0.21, Mosquitto 2.1.4 and EMQX 6.2.4.
+> This version is built and tested with Blood 0.0.23, Mosquitto 2.1.4 and EMQX 6.2.4.
 
 ## Install
 
@@ -30,7 +30,7 @@ Package {
     deps: [
         Dep {
             name: "mqtt"
-            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.1.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
