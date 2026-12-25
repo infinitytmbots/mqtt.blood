@@ -19,7 +19,7 @@ sed -i.bak '/toolchain:/d' "$work/blood/mqtt/package.blood" && rm "$work/blood/m
 cat > "$work/blood/workspace.blood" <<'W'
 Workspace {
     members: ["mqtt", "bench"]
-    toolchain: "0.0.21"
+    toolchain: "0.0.23"
 }
 W
 (cd "$work/blood" && blood pkg lock >/dev/null && blood build bench.main -o "$work/bench-blood")

@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
 
+## 0.1.1
+
+For Blood 0.0.23. Nothing in the library changed.
+
 ## 0.1.0
 
 First release, for Blood 0.0.21.
