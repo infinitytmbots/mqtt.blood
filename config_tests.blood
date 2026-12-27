@@ -48,6 +48,7 @@ priv fn settings_error(change: (mut mqtt.Config) -> ()) -> bool {
 test "settings that can't work are refused" {
     mqtt.Config { host: "h" }.validate()?
     assert settings_error() { mut c => c.host = "" }
+    assert settings_error() { mut c => c.host = "broker\x7f" }
     assert settings_error() { mut c => c.client_id = "a\0" }
     assert settings_error() { mut c => c.receive_maximum = 0 }
     assert settings_error() { mut c => c.max_packet_size = 1 }

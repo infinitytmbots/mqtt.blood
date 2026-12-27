@@ -54,3 +54,5 @@ It doesn't come back if that would fail the same way or do harm:
 ## Keep-alive
 
 Calls drive network progress. Keep one task in `recv` for subscriptions. A publisher that can sit idle can use `client.run()?` in a separate task for keep-alive and reconnects. Cancel the task before closing the client. If no call serves the connection, the broker can disconnect an idle client and publish its will.
+
+While a [full inbox](receive.html#when-messages-come-too-fast) pauses reading, pings still go out, but a silent broker is only noticed once reading goes on or a write fails.

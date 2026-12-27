@@ -15,11 +15,13 @@ trap cleanup EXIT
 mkdir "$work/blood"
 (cd "$here/.." && tar cf - --exclude .blood --exclude .git --exclude bench --exclude docs .) | (mkdir "$work/blood/mqtt" && cd "$work/blood/mqtt" && tar xf -)
 cp -R "$here/blood" "$work/blood/bench"
-sed -i.bak '/toolchain:/d' "$work/blood/mqtt/package.blood" && rm "$work/blood/mqtt/package.blood.bak" "$work/blood/mqtt/package.lock"
-cat > "$work/blood/workspace.blood" <<'W'
+toolchain=$(sed -n 's/^ *toolchain: //p' "$here/../package.blood")
+sed '/^ *toolchain:/d' "$here/../package.blood" > "$work/blood/mqtt/package.blood"
+rm "$work/blood/mqtt/package.lock"
+cat > "$work/blood/workspace.blood" <<W
 Workspace {
     members: ["mqtt", "bench"]
-    toolchain: "0.0.23"
+    toolchain: $toolchain
 }
 W
 (cd "$work/blood" && blood pkg lock >/dev/null && blood build bench.main -o "$work/bench-blood")

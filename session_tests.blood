@@ -602,6 +602,17 @@ test "MQTT-3.1.2-20: a quiet connection is pinged, and a dead one is given up" {
     assert sent(mut never)?.is_empty() && never.next_timer() is .None
 }
 
+test "while input is paused, pings go on and a missing answer proves nothing" {
+    let s = connected() { c => c.keep_alive = 10 }?
+    for t in [10u64, 15, 20] {
+        s.check_time(t * S, true)?
+        assert sent(mut s)? == [.PingReq]
+    }
+    // Reading again, the broker gets the usual time to answer the last one.
+    s.check_time(24 * S)?
+    assert (try s.check_time(25 * S)) is .Err(.Network { .. })
+}
+
 test "MQTT-3.3.2-6: time spent waiting here counts towards a message's expiry" {
     let s = started() { _c => () }
     let with_expiry = mqtt.PublishOptions { qos: .AtLeastOnce, properties: mqtt.Properties { message_expiry_interval: .Some(10) } }

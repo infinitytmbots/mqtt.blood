@@ -418,6 +418,36 @@ test "live: a slow MQTT 3.1.1 receiver drains a full inbox without losing messag
     }
 }
 
+test "live: a full inbox that nobody empties keeps its connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = address("MQTT_TEST_URL")
+        assert is_set_up(found)
+        let .Some(url) = found else { return }
+        for version in [mqtt.Version.V5, .V3_1_1] {
+            let c = config(url, version)?
+            c.receive_maximum = 5
+            c.keep_alive = 1
+            let receiver = mqtt.Client.connect_with(c)?
+            defer receiver.close()
+            let sender = mqtt.Client.connect_with(config(url)?)?
+            defer sender.close()
+            let topic = random_name("paused/")?
+            let _ = receiver.subscribe(topic, .AtLeastOnce)?
+            for i in 0..15 { sender.publish_via_queue(topic, "$i", at(.AtLeastOnce))? }
+            sender.flush()?
+            // Several times the keep-alive. The answers to pings wait behind a message.
+            scope {
+                let serving = fork { receiver.run() ?? () }
+                let _ = try sender.recv_timeout(4_000)
+                serving.cancel()
+            }
+            assert receiver.status().reconnects == 0
+            for i in 0..15 { assert receiver.recv_timeout(2_000)? is .Some(m) && m.text()? == "$i" }
+            assert receiver.status().reconnects == 0
+        }
+    }
+}
+
 test "live: run keeps an idle publisher connected" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let found = address("MQTT_TEST_URL")
