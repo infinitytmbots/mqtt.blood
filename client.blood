@@ -666,7 +666,7 @@ priv fn State.take_packets(mut s: State, mut l: internal.Link, want: Want, now: 
         s.connections += 1
         s.online_ns = now
     }
-    if quiet { s.session.check_time(now)? }
+    if quiet { s.session.check_time(now, l.unread)? }
 }
 
 /// Moves bytes both ways without waiting, or goes on with setting up the connection. Returns

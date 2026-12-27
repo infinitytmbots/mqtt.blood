@@ -16,7 +16,7 @@ It needs Docker, Node.js, Rust and Python, uses port 38873 on 127.0.0.1, and wor
 
 ## Results
 
-Blood 0.0.20, MQTT.js 5.18.1 on Node.js 24.22.1, rumqttc 0.25.1 with Rust 1.97.1, Mosquitto 2.1.4 in Docker 29.4, macOS 27.2.1 on an Apple M5, 2026-12-24. Nine rounds, with other work running on the computer (load 12 to 15 on 10 cores).
+Blood 0.0.20, MQTT.js 5.18.1 on Node.js 24.22.1, rumqttc 0.25.1 with Rust 1.97.1, Mosquitto 2.1.4 in Docker 29.4, macOS 27.2.1 on an Apple M4 Pro, 2026-12-24. Nine rounds, with other work running on the computer (load 12 to 15 on 10 cores).
 
 | Median of 9 rounds | mqtt.blood | mqtt.blood, one task | MQTT.js | rumqttc |
 |---|---:|---:|---:|---:|

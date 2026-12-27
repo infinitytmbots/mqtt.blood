@@ -2,6 +2,12 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
 
+## 0.1.2
+
+- Updated to Blood 0.0.25 and its TLS packages.
+- Fixed lost messages on MQTT 3.1.1: with a full inbox and nobody in `recv`, the client took a missing ping answer for a dead broker and reconnected.
+- Settings validation now checks the host and path without joining or copying them.
+
 ## 0.1.1
 
 For Blood 0.0.23. Nothing in the library changed.

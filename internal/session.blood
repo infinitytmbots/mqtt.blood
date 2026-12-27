@@ -832,11 +832,12 @@ pub fn Session.next_timer(s: Session) -> Option<u64> {
     .Some(if s.ping_ns is .Some(at) { std.num.max(at, s.heard_ns) + every / 2 } else { s.sent_ns + every })
 }
 
-/// Pings the broker if nothing was sent for a while, and fails if it stopped answering.
-pub fn Session.check_time(mut s: Session, now: u64) fails { mqtt.Error } {
+/// Pings the broker if nothing was sent for a while, and fails if it stopped answering. While input
+/// is `paused`, its answers may wait behind a message, so this only goes on pinging.
+pub fn Session.check_time(mut s: Session, now: u64, paused: bool = false) fails { mqtt.Error } {
     let .Some(due) = s.next_timer() else { return }
     if now < due { return }
-    if s.ping_ns is .Some(_) {
+    if s.ping_ns is .Some(_) && !paused {
         s.fault = .KeepAliveTimeout
         fail .Network { address: address(s.config), reason: "the broker stopped answering", sent: true }
     }

@@ -4,13 +4,13 @@
 
 **An MQTT client for Blood.**
 
-[Documentation](https://infinitytmbots.github.io/mqtt.blood/) · [Get started](#get-started) · [Examples](#examples) · [Settings](#settings) · [Speed](#speed) · [Security](#security) · [Limits](#limits) · [Changelog](CHANGELOG.md)
+[Documentation](https://mqtt.bloodpkgs.org/) · [Get started](#get-started) · [Examples](#examples) · [Settings](#settings) · [Speed](#speed) · [Security](#security) · [Limits](#limits) · [Changelog](CHANGELOG.md)
 
 </div>
 
 > [!WARNING]
 > **Not for production yet.** Blood is early pre-alpha, and its cryptography and TLS, which `mqtts://` and `wss://` rely on, are unaudited.
-> This version is built and tested with Blood 0.0.23, Mosquitto 2.1.4 and EMQX 6.2.4.
+> This version is built and tested with Blood 0.0.25, Mosquitto 2.1.4 and EMQX 6.2.4.
 
 mqtt is a library for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks MQTT 5.0 and 3.1.1 over TCP, TLS and WebSocket.
 
@@ -38,7 +38,7 @@ Package {
     deps: [
         Dep {
             name: "mqtt"
-            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.1.1" }
+            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.1.2" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -191,7 +191,7 @@ Change the fields of `mqtt.Config.from_url(url)?` and pass it to `mqtt.Client.co
 
 ## Speed
 
-Compared with MQTT.js 5.18.1 on Node.js 24.22 and `rumqttc` 0.25.1, on one local Mosquitto 2.1.4 in Docker on an Apple M5. Median of nine rounds, 100-byte messages. More is better, except for latency.
+Compared with MQTT.js 5.18.1 on Node.js 24.22 and `rumqttc` 0.25.1, on one local Mosquitto 2.1.4 in Docker on an Apple M4 Pro. Median of nine rounds, 100-byte messages. More is better, except for latency.
 
 | | mqtt.blood | MQTT.js | rumqttc |
 |---|---:|---:|---:|

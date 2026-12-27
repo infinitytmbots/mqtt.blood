@@ -152,11 +152,16 @@ priv fn split_host(text: str) -> (str, Option<u16>) from {} fails { Error } {
 
 priv fn bad_port() -> Error { .Config("a port must be a number between 1 and 65535") }
 
+priv fn check_request_part(bytes: [u8]) fails { Error } {
+    for b in bytes { if b <= ' ' || b == 0x7f { fail .Config("the host or path has a space or control character") } }
+}
+
 /// Fails if the settings can't work together. Connecting does this first.
 pub fn Config.validate(c: Config) fails { Error } {
     if c.host.is_empty() { fail .Config("the host is missing") }
     // Both go into the WebSocket's HTTP request.
-    for b in std.bytes.of_str(c.host.concat(c.path)) { if b <= ' ' || b == 0x7f { fail .Config("the host or path has a space or control character") } }
+    check_request_part(c.host)?
+    check_request_part(c.path)?
     if !c.path.starts_with("/") { fail .Config("the path must start with /") }
     if c.receive_maximum == 0 { fail .Config("receive_maximum must be at least 1") }
     if c.send_queue == 0 || c.send_queue > 50_000 { fail .Config("send_queue must be between 1 and 50000") }
