@@ -2,6 +2,8 @@
 
 # mqtt
 
+[![BloodPkg](https://bloodpkg.org/badge/infinitytmbots/mqtt.blood.svg)](https://bloodpkg.org/pkg/infinitytmbots/mqtt.blood/)
+
 **An MQTT client for Blood.**
 
 [Documentation](https://mqtt.bloodpkgs.org/) · [Get started](#get-started) · [Examples](#examples) · [Settings](#settings) · [Speed](#speed) · [Security](#security) · [Limits](#limits) · [Changelog](CHANGELOG.md)
