@@ -1,0 +1,100 @@
+# Looks for new releases of Blood. When there is one, this moves the repository to it and opens a pull request, which
+# also says if `blood check` refuses the code.
+#
+# It needs "Allow GitHub Actions to create and approve pull requests", in the repository's settings under
+# Actions, General.
+name: blood
+on:
+  schedule:
+    - cron: "35 */6 * * *" # Every six hours.
+  workflow_dispatch: # Adds a "Run workflow" button under Actions.
+concurrency:
+  group: blood
+permissions: {}
+# Two jobs, so that the one that downloads and compiles packages can't write to the repository.
+jobs:
+  update:
+    if: github.repository_owner == 'infinitytmbots'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      pin: ${{ steps.versions.outputs.pin }}
+      newest: ${{ steps.versions.outputs.newest }}
+      retry: ${{ steps.versions.outputs.retry }}
+      tests: ${{ steps.check.outcome }}
+    env:
+      PROJECTS: "."
+      MENTIONS: >-
+        README.md docs/index.md
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Look for a new version
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/blood_update.sh versions
+      - name: Install it
+        if: steps.versions.outputs.newest != ''
+        env:
+          BLOOD_VERSION: ${{ steps.versions.outputs.newest }}
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Move to it
+        if: steps.versions.outputs.newest != ''
+        env:
+          PIN: ${{ steps.versions.outputs.pin }}
+          NEWEST: ${{ steps.versions.outputs.newest }}
+        run: bash .github/scripts/blood_update.sh change
+      - name: Check the code
+        id: check
+        if: steps.versions.outputs.newest != ''
+        continue-on-error: true # The pull request then says so.
+        run: bash .github/scripts/blood_update.sh check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.versions.outputs.newest != ''
+        with:
+          name: update
+          path: ${{ runner.temp }}/update
+          if-no-files-found: error
+          retention-days: 7
+  propose:
+    needs: update
+    if: needs.update.outputs.newest != '' || needs.update.outputs.retry != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write # Starts the tests, which GitHub doesn't do by itself for what a workflow has pushed.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.update.outputs.newest != ''
+        with:
+          name: update
+          path: ${{ runner.temp }}/update
+      - name: Open the pull request
+        if: needs.update.outputs.newest != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ needs.update.outputs.pin }}
+          NEWEST: ${{ needs.update.outputs.newest }}
+          TESTS: ${{ needs.update.outputs.tests }}
+        run: bash .github/scripts/blood_update.sh propose
+      - name: Retry a missing CI dispatch
+        if: needs.update.outputs.retry != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEWEST: ${{ needs.update.outputs.retry }}
+        run: bash .github/scripts/blood_update.sh retry

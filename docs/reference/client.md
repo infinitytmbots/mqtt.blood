@@ -189,6 +189,9 @@ Says goodbye to the broker and closes the connection. The broker doesn't publish
 
 Messages that weren't acknowledged are given up: call [`Client.flush`](client.html#client-flush) first if they matter.
 
+With TLS, close it inside the `provide` that it connected in. Anywhere else the goodbye can't be
+encrypted, so the connection just ends and the broker publishes the will. See [`Io`](package.html#io).
+
 <h2 id="status">Status</h2>
 
 ```rust

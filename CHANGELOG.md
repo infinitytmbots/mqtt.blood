@@ -2,6 +2,21 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
 
+## 0.2.0
+
+For Blood 0.0.28. Apps now choose who does TLS, because Blood 0.0.27 leaves that to them. This breaks code written for 0.1.2, which doesn't compile with Blood 0.0.26 or later.
+
+- **`mqtt.Io` includes `tls.Tls`.** Add TLS layers where you provide `std.sys.Host`:
+
+  ```rust
+  provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } { .. }
+  ```
+
+  Connect, use and close a client inside the same `provide`, or the broker publishes its will.
+- In `package.blood`, set `toolchain: "0.0.28"`, add the dependencies `tls` and `tls.awslc`, remove the grant for `["mqtt", "tls"]`, and give the other grant a `source`. [Get started](README.md#get-started) has all of it.
+- `mqtts://` and `wss://` now also work with [AWS-LC](https://github.com/aws/aws-lc), through Blood's `tls.awslc`. Blood's own TLS is `tls.Unaudited`.
+- With `tls.Disabled`, encrypted connections fail with an `Error.Tls` that says why.
+
 ## 0.1.2
 
 - Updated to Blood 0.0.25 and its TLS packages.

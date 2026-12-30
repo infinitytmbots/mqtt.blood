@@ -60,5 +60,5 @@ priv fn run(url: str) needs { mqtt.Io, std.sys.Stdio, std.tasks.Tasks } fails { 
 }
 
 pub fn main() -> () fails { mqtt.Error, std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.sys.Env.var("MQTT_BENCH_URL") ?? "mqtt://127.0.0.1:38873")? }
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } { run(std.sys.Env.var("MQTT_BENCH_URL") ?? "mqtt://127.0.0.1:38873")? }
 }

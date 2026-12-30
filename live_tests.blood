@@ -59,7 +59,7 @@ priv fn round_trip(c: mqtt.Config) -> bool needs { mqtt.Io } fails { mqtt.Error,
 }
 
 test "live: every transport, with both versions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         assert is_set_up(address("MQTT_TEST_URL"))
         for name in ["MQTT_TEST_URL", "MQTT_TEST_LOGIN", "MQTT_TEST_TLS", "MQTT_TEST_WS", "MQTT_TEST_WSS"] {
             let .Some(url) = address(name) else { continue }
@@ -73,7 +73,7 @@ test "live: every transport, with both versions" {
 }
 
 test "live: refused logins and certificates" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         assert is_set_up(address("MQTT_TEST_TLS"))
         if address("MQTT_TEST_LOGIN") is .Some(url) {
             for version in [mqtt.Version.V5, .V3_1_1] {
@@ -105,7 +105,7 @@ test "live: refused logins and certificates" {
 }
 
 test "live: properties, retained messages and subscribe options" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -144,7 +144,7 @@ test "live: properties, retained messages and subscribe options" {
 }
 
 test "live: a shared subscription gives each message to one client" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -163,7 +163,7 @@ test "live: a shared subscription gives each message to one client" {
 }
 
 test "live: the will is published when the connection breaks, not when it is closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -190,7 +190,7 @@ test "live: the will is published when the connection breaks, not when it is clo
 }
 
 test "live: a session keeps messages for a client that comes back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -219,7 +219,7 @@ test "live: a session keeps messages for a client that comes back" {
 }
 
 test "live: a quiet connection stays alive" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -255,7 +255,7 @@ priv fn survives(url: str, version: mqtt.Version, qos: mqtt.QoS, cut: str, sendi
 }
 
 test "live: every packet of a QoS 1 exchange can get lost with the connection" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_FAULTS")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -269,7 +269,7 @@ test "live: every packet of a QoS 1 exchange can get lost with the connection" {
 }
 
 test "live: every packet of a QoS 2 exchange can get lost, and each message still arrives once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_FAULTS")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -283,7 +283,7 @@ test "live: every packet of a QoS 2 exchange can get lost, and each message stil
 }
 
 test "live: bulk publishing at every QoS never stalls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -305,7 +305,7 @@ test "live: bulk publishing at every QoS never stalls" {
 }
 
 test "live: two tasks share a client under load" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -326,7 +326,7 @@ test "live: two tasks share a client under load" {
 }
 
 test "live: losing PUBREL with default expiry leaves the outcome unknown" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_FAULTS")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -349,7 +349,7 @@ test "live: losing PUBREL with default expiry leaves the outcome unknown" {
 }
 
 test "live: delivery from a different client cannot release a blocked inbox" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -381,7 +381,7 @@ test "live: delivery from a different client cannot release a blocked inbox" {
 }
 
 test "live: lost UNSUBACK must not reactivate a subscription" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_FAULTS")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -399,7 +399,7 @@ test "live: lost UNSUBACK must not reactivate a subscription" {
 }
 
 test "live: a slow MQTT 3.1.1 receiver drains a full inbox without losing messages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -419,7 +419,7 @@ test "live: a slow MQTT 3.1.1 receiver drains a full inbox without losing messag
 }
 
 test "live: a full inbox that nobody empties keeps its connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }
@@ -449,7 +449,7 @@ test "live: a full inbox that nobody empties keeps its connection" {
 }
 
 test "live: run keeps an idle publisher connected" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let found = address("MQTT_TEST_URL")
         assert is_set_up(found)
         let .Some(url) = found else { return }

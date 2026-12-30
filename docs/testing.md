@@ -16,7 +16,7 @@ fn alarm(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
 }
 
 test "a hot room raises the alarm" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.new()?
         defer fake.close()
         fake.publish("home/kitchen/temperature", "31")
@@ -35,7 +35,7 @@ test "a hot room raises the alarm" {
 
 ```rust
 test "a lost connection goes unnoticed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.new()?
         defer fake.close()
         let _ = fake.client().subscribe("home/#", .AtLeastOnce)?

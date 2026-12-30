@@ -315,6 +315,9 @@ pub fn Client.status(c: Client) -> Status {
 /// Says goodbye to the broker and closes the connection. The broker doesn't publish the will.
 ///
 /// Messages that weren't acknowledged are given up: call [[Client.flush]] first if they matter.
+///
+/// With TLS, close it inside the `provide` that it connected in. Anywhere else the goodbye can't be
+/// encrypted, so the connection just ends and the broker publishes the will. See [[Io]].
 pub fn Client.close(move c: Client) needs { Io } {
     let Client { state, waker, .. } = move c
     let State { session, link, waiters, .. } = sole_state(move state)
@@ -331,7 +334,7 @@ pub fn Client.close(move c: Client) needs { Io } {
 }
 
 /// Writes what is left, for a second at most.
-priv fn say_goodbye(mut l: internal.Link, move last: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn say_goodbye(mut l: internal.Link, move last: std.bytes.Bytes) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let until = std.sys.Clock.now() + CLOSE_LIMIT_NS
     l.finish(until)?
     l.send(move last)?

@@ -324,7 +324,7 @@ priv fn Session.write_message(mut s: Session, topic: str, payload: [u8], options
     let d = Delivery { id, duplicate }
     if s.config.auto_topic_alias && s.broker.topic_alias_maximum > 0 {
         if s.aliases.get_view_str(topic) is .Some(known) {
-            d.topic_alias = known.to_owned()
+            d.topic_alias = known
             d.alias_only = true
         } else if s.aliases.len() < s.broker.topic_alias_maximum.to_u64() {
             d.topic_alias = (s.aliases.len() + 1).to_u16()
@@ -354,7 +354,7 @@ pub fn Session.pump(mut s: Session, now: u64) {
     }
     let most = s.broker.receive_maximum.to_u64()
     while s.output.len() < OUTPUT_LEN && s.repeat.front() is .Some(next) {
-        let id = next.to_owned()
+        let id = next
         if s.counted >= most && s.inflight.get_view(id) is .Some(i) && i.work is .Publish(_) { break }
         let _ = s.repeat.pop_front()
         s.send_again(id)
@@ -711,7 +711,7 @@ pub fn Session.acknowledge(mut s: Session, m: mqtt.Message) {
     loop {
         let next = if one { s.pubacks.front() } else { s.pubrecs.front() }
         let .Some(head) = next else { break }
-        let ready = head.to_owned()
+        let ready = head
         if !(s.incoming.get_cloned(ready) is .Some(.Ready)) { break }
         if one {
             let _ = s.pubacks.pop_front()

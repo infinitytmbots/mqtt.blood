@@ -2,5 +2,8 @@
 Package {
     name: "mqtt-bench"
     entry: "bench.main"
-    deps: [Dep { name: "mqtt", caps: [.Clock, .Fs, .Net, .Random] }]
+    deps: [
+        Dep { name: "mqtt", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }

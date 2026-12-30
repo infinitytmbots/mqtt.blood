@@ -83,7 +83,7 @@ fn alarm(client: mqtt.Client) needs { mqtt.Io } fails { mqtt.Error } {
 }
 
 test "a hot room raises the alarm" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.new()?
         defer fake.close()
         fake.publish("home/kitchen/temperature", "31")
@@ -93,7 +93,7 @@ test "a hot room raises the alarm" {
 }
 
 test "a lost connection goes unnoticed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.new()?
         defer fake.close()
         let _ = fake.client().subscribe("home/#", .AtLeastOnce)?
@@ -104,7 +104,7 @@ test "a lost connection goes unnoticed" {
 }
 
 test "the other examples" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = mqtt.Fake.with_config(mqtt.Config { host: "fake", send_queue: 3 })?
         defer fake.close()
         hello(fake.client())?
@@ -141,7 +141,7 @@ test "the other examples" {
 }
 
 test "messages that weren't stored aren't acknowledged" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(mqtt.Config { host: "fake", manual_acks: true })?
         defer fake.close()
         let _ = fake.client().subscribe("a", .AtLeastOnce)?

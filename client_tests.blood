@@ -6,7 +6,7 @@ priv fn quick() -> mqtt.Config { mqtt.Config { host: "fake", reconnect_min_ms: 1
 priv fn at(qos: mqtt.QoS) -> mqtt.PublishOptions { mqtt.PublishOptions { qos } }
 
 test "a message goes out and comes back, at every QoS and with both versions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         for version in [mqtt.Version.V5, .V3_1_1] {
             let fake = mqtt.Fake.with_config(mqtt.Config { version, ..quick() })?
             defer fake.close()
@@ -23,7 +23,7 @@ test "a message goes out and comes back, at every QoS and with both versions" {
 }
 
 test "waiting for a message ends when time is up" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(quick())?
         defer fake.close()
         let started = std.sys.Clock.now()
@@ -34,7 +34,7 @@ test "waiting for a message ends when time is up" {
 }
 
 test "try_publish and flush" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(mqtt.Config { send_queue: 50, ..quick() })?
         defer fake.close()
         for i in 0..500 { fake.client().try_publish("n", "$i", at(.AtLeastOnce))? }
@@ -50,7 +50,7 @@ test "try_publish and flush" {
 }
 
 test "publish_via_queue waits for space, keeps the order, and gives up in time" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         for size in [1u64, 7] {
             let fake = mqtt.Fake.with_config(mqtt.Config { send_queue: size, ..quick() })?
             defer fake.close()
@@ -87,7 +87,7 @@ priv fn meet(ready: std.sync.Atomic<u64>) {
 }
 
 test "a message queued while the serving task leaves is still sent at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         for _ in 0..20 {
             let fake = mqtt.Fake.with_config(quick())?
             defer fake.close()
@@ -115,7 +115,7 @@ test "a message queued while the serving task leaves is still sent at once" {
 }
 
 test "refusals reach the call they belong to" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(quick())?
         defer fake.close()
         fake.refuse("secret/#", .NotAuthorized)
@@ -130,7 +130,7 @@ test "refusals reach the call they belong to" {
 }
 
 test "after a lost connection, subscriptions come back and messages go out" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(quick())?
         defer fake.close()
         let client = fake.client()
@@ -146,7 +146,7 @@ test "after a lost connection, subscriptions come back and messages go out" {
 }
 
 test "without reconnecting, a lost connection ends the client" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(mqtt.Config { reconnect: false, ..quick() })?
         defer fake.close()
         fake.disconnect()
@@ -158,7 +158,7 @@ test "without reconnecting, a lost connection ends the client" {
 }
 
 test "manual acknowledgements through the client" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.with_config(mqtt.Config { manual_acks: true, receive_maximum: 1, ..quick() })?
         defer fake.close()
         fake.publish("a", "1", at(.AtLeastOnce))
@@ -171,7 +171,7 @@ test "manual acknowledgements through the client" {
 }
 
 test "many tasks publish on one client while another receives" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = mqtt.Fake.with_config(quick())?
         defer fake.close()
         let client = fake.client()
@@ -192,7 +192,7 @@ test "many tasks publish on one client while another receives" {
 }
 
 test "a cancelled task stops waiting" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = mqtt.Fake.with_config(quick())?
         defer fake.close()
         let client = fake.client()
@@ -209,7 +209,7 @@ test "a cancelled task stops waiting" {
 }
 
 test "run serves a publisher until cancelled and leaves the client usable" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = mqtt.Fake.with_config(quick())?
         defer fake.close()
         let client = fake.client()

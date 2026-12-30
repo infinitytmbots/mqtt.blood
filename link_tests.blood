@@ -50,7 +50,7 @@ priv fn connect_failure(answers: Vec<Vec<u8>>) -> Option<Error> needs { Io, std.
 }
 
 test "a broker that is silent, talks nonsense, or refuses" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         assert connect_failure([])? is .Some(.Timeout { sent: false, .. })
         assert connect_failure([std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n")])? is .Some(.Protocol(_))
         assert connect_failure([[0x20u8, 3, 0, 0x87, 0]])? is .Some(.ConnectionRefused { reason: .NotAuthorized, .. })
@@ -60,8 +60,19 @@ test "a broker that is silent, talks nonsense, or refuses" {
     }
 }
 
+test "an app that provides tls.Disabled hears that when it asks for TLS" {
+    provide { std.sys.Host, tls.Disabled } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        for transport in [Transport.Tls, .WebSocketTls] {
+            let config = Config { transport, ..local(std.sys.Net.local_port(listener)?) }
+            assert refusal(config) is .Some(.Tls { reason, .. }) && reason.contains("tls.Disabled")
+        }
+    }
+}
+
 test "a broker that is gone, or whose first address doesn't answer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.Dns.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, tls.Disabled, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, std.sys.Dns.Memory, std.tasks.PoolTasks } {
         let listener = listen()?
         defer std.sys.Net.close_quiet(move listener)
         let config = local(std.sys.Net.local_port(listener)?)
@@ -80,7 +91,7 @@ test "a broker that is gone, or whose first address doesn't answer" {
 }
 
 test "a broker that breaks the rules hears why" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let listener = listen()?
         defer std.sys.Net.close_quiet(move listener)
         let config = local(std.sys.Net.local_port(listener)?)
@@ -107,7 +118,7 @@ test "a broker that breaks the rules hears why" {
 }
 
 test "a WebSocket carries MQTT, and pings are answered" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let listener = listen()?
         defer std.sys.Net.close_quiet(move listener)
         let config = local(std.sys.Net.local_port(listener)?)
@@ -146,7 +157,7 @@ test "a WebSocket carries MQTT, and pings are answered" {
 }
 
 test "when the serving task leaves, another takes over" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let fake = Fake.new()?
         defer fake.close()
         let client = fake.client()
