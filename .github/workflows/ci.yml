@@ -1,6 +1,8 @@
 name: ci
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch: # Adds a "Run workflow" button under Actions.
 # A new push to a pull request stops the run of the one before.
 concurrency:
@@ -18,6 +20,7 @@ jobs:
           # The property tests only run on Blood's virtual machine, so not with `--release` or `--guard`.
           - name: Linux
             run: |
+              bash .github/scripts/test_blood_update.sh
               python3 .github/scripts/api_docs.py --check
               blood check
               blood lint *.blood internal/*.blood
@@ -40,7 +43,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      BLOOD_VERSION: 0.0.25 # Keep in step with `toolchain` in package.blood.
       BLOOD_NO_VERDICT_CACHE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,8 +50,9 @@ jobs:
           persist-credentials: false
       - name: Install Blood
         run: |
-          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install.sh"
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
+          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          BLOOD_VERSION="$version" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg lock
       - run: ${{ matrix.run }}

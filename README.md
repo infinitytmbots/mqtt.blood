@@ -9,8 +9,8 @@
 </div>
 
 > [!WARNING]
-> **Not for production yet.** Blood is early pre-alpha, and its cryptography and TLS, which `mqtts://` and `wss://` rely on, are unaudited.
-> This version is built and tested with Blood 0.0.25, Mosquitto 2.1.4 and EMQX 6.2.4.
+> **Not for production yet.** Blood is early pre-alpha, and nobody has audited its TLS and cryptography, nor its bindings to AWS-LC.
+> This version is built and tested with Blood 0.0.28, Mosquitto 2.1.4 and EMQX 6.2.4.
 
 mqtt is a library for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks MQTT 5.0 and 3.1.1 over TCP, TLS and WebSocket.
 
@@ -34,18 +34,18 @@ A client needs the network, so Blood asks you to allow that. Put this in your `p
 ```rust
 Package {
     name: "app"
+    toolchain: "0.0.28"
     entry: "app.main"
     deps: [
         Dep {
             name: "mqtt"
-            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.1.2" }
+            source: .Git { url: "https://github.com/infinitytmbots/mqtt.blood", tag: "v0.2.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
-    grants: [
-        Grant { via: ["mqtt", "tls"], caps: [.Fs] }
-        Grant { via: ["mqtt", "tls.io"], caps: [.Fs, .Net] }
-    ]
+    grants: [Grant { source: .Blood, via: ["mqtt", "tls.io"], caps: [.Fs, .Net] }]
 }
 ```
 
@@ -53,7 +53,7 @@ Package {
 namespace app
 
 pub fn main() fails { std.sys.IoError, mqtt.Error, std.Malformed } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
         let client = mqtt.Client.connect("mqtt://localhost:1883")?
         defer client.close()
         let _ = client.subscribe("home/+/temperature", .AtLeastOnce)?
@@ -65,6 +65,18 @@ pub fn main() fails { std.sys.IoError, mqtt.Error, std.Malformed } {
 ```
 
 This prints `home/kitchen/temperature: 21.5`.
+
+### Choose a TLS layer
+
+Your app chooses who does TLS, even if it only uses `mqtt://`. The program above uses AWS-LC:
+
+| Layers to provide | |
+|---|---|
+| `tls.awslc.Sys, tls.awslc.Live` | [AWS-LC](https://github.com/aws/aws-lc), Amazon's TLS library in C. Doesn't build for musl or Windows on ARM. |
+| `tls.Unaudited` | Blood's own TLS. Leave out the dependency `tls.awslc`. |
+| `tls.Disabled` | Refuses `mqtts://` and `wss://`. For tests, and apps that only use plain text. |
+
+Put one `provide` around everything that uses the client, from connecting to closing. An encrypted connection only works with the layer that opened it, and a second `provide` of the same name is another layer. `close` can't say goodbye there, so the broker publishes the will.
 
 ## Examples
 
@@ -154,7 +166,7 @@ fn pay(client: mqtt.Client, order: str) -> str needs { mqtt.Io } {
 
 ```rust
 test "a hot room raises the alarm" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let fake = mqtt.Fake.new()?
         defer fake.close()
         fake.publish("home/kitchen/temperature", "31")
@@ -252,4 +264,4 @@ They use ports 38883 to 38898 on 127.0.0.1, and stop the broker at the end.
 
 Bug reports and ideas are welcome in [issues](https://github.com/infinitytmbots/mqtt.blood/issues). This is an independent project, not made by the Blood team, OASIS or Eclipse.
 
-mqtt is [MIT licensed](LICENSE).
+mqtt is [MIT licensed](LICENSE), and operates solely on a non-profit basis. The license lets you use it for anything, also commercially.

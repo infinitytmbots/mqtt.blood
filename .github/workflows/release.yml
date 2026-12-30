@@ -1,0 +1,52 @@
+# Releases what is merged into main, once its tests have passed and if its version has no release yet: makes the tag,
+# and a release with what CHANGELOG.md says about the version. Without a new version, it does nothing.
+name: release
+on:
+  # To try again, run the tests on main again: Actions, ci, "Run workflow".
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+concurrency:
+  group: release
+permissions:
+  contents: read
+jobs:
+  release:
+    # A pull request from a branch of that name also counts as main, and it isn't merged.
+    if: >-
+      github.repository_owner == 'infinitytmbots' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Release a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          version=$(sed -nE 's/^ *version: "([^"]+)".*/\1/p' package.blood | sort -u)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::This isn't one version: $(tr '\n' ' ' <<<"$version")"
+            exit 1
+          fi
+          # Fails if GitHub can't be asked, instead of taking that for a no.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "v$version" <<<"$releases"; then
+            echo "$version is released already."
+            exit 0
+          fi
+          # The release would be of whatever has that tag, and not of what was tested.
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -Fxq "refs/tags/v$version" <<<"$tags"; then
+            echo "::error::There is a tag v$version without a release. Delete the tag, or make the release by hand."
+            exit 1
+          fi
+          python3 .github/scripts/release_notes.py "$version" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" > "$RUNNER_TEMP/notes.md"
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "$version" --notes-file "$RUNNER_TEMP/notes.md"

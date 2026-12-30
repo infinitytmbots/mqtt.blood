@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs live_tests.blood on a real broker. Run from the package root: integration.sh {mosquitto|emqx} [test flags]
+# Runs live_tests.blood on a real broker, and those with TLS on both TLS layers.
+# Run from the package root: integration.sh {mosquitto|emqx} [test flags]
 # Everything it starts is temporary, bound to loopback, and stopped at the end.
 set -euo pipefail
 umask 077
@@ -99,4 +100,17 @@ if [[ -n "${MQTT_TEST_RUN:-}" ]]; then
     bash -c "$MQTT_TEST_RUN"
 else
     blood test live_tests.blood --timeout 100 "$@"
+    # The tests that use TLS, again on AWS-LC. In a copy, because Blood only takes C code from `deps`, and there
+    # everyone who installs mqtt would have to allow it.
+    mkdir "$work/awslc"
+    tar cf - --exclude .blood --exclude .git --exclude bench --exclude docs . | tar xf - -C "$work/awslc"
+    cd "$work/awslc"
+    perl -pi -e 's/^    deps: \[\n/$&        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }\n/' package.blood
+    perl -pi -e 's/tls\.Unaudited/tls.awslc.Sys, tls.awslc.Live/' live_tests.blood
+    grep -q 'tls\.awslc' package.blood
+    grep -q 'tls\.awslc\.Live' live_tests.blood
+    blood pkg lock
+    for name in "every transport" "refused logins and certificates"; do
+        blood test live_tests.blood --timeout 100 -k "$name"
+    done
 fi

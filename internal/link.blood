@@ -87,6 +87,7 @@ priv fn tls_error(c: mqtt.Config, e: tls.Error) -> mqtt.Error {
         .Io { fault } => io_error(c, fault),
         .Truncated { .. } => closed_by_broker(c),
         .Cert { fault, .. } => .Tls { address: address(c), reason: certificate_fault(fault) },
+        .Disabled => .Tls { address: address(c), reason: "the app provides tls.Disabled, which refuses TLS" },
         other => .Tls { address: address(c), reason: std.text.show(other) },
     }
 }
@@ -153,7 +154,7 @@ priv fn release_fake(move fake: Option<FakeScript>) { if move fake is .Some(scri
 
 priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poll) ?? () }
 
-pub fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+pub fn close_link(move l: Link) needs { std.sys.Net, tls.Tls, std.sys.Poll } {
     l.hang_up()
     let Link { channel, poll, fake, .. } = move l
     close_channel(move channel)
@@ -161,7 +162,7 @@ pub fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
     release_fake(move fake)
 }
 
-priv fn close_channel(move c: Channel) needs { std.sys.Net } {
+priv fn close_channel(move c: Channel) needs { std.sys.Net, tls.Tls } {
     match move c {
         .Closed => (),
         .Dialing { fd } | .Plain { fd } => std.sys.Net.close_quiet(move fd),
@@ -172,10 +173,10 @@ priv fn close_channel(move c: Channel) needs { std.sys.Net } {
 }
 
 /// Closes the channel there is, and uses `next` from now on.
-priv fn Link.put(mut l: Link, move next: Channel) needs { std.sys.Net } { close_channel(std.mem.replace(mut l.channel, move next)) }
+priv fn Link.put(mut l: Link, move next: Channel) needs { std.sys.Net, tls.Tls } { close_channel(std.mem.replace(mut l.channel, move next)) }
 
 /// Closes the connection, if there is one. The link can open another.
-pub fn Link.hang_up(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
+pub fn Link.hang_up(mut l: Link) needs { std.sys.Net, tls.Tls, std.sys.Poll } {
     l.unwatch()
     l.put(.Closed)
     l.open = false
@@ -195,7 +196,7 @@ pub fn Link.hang_up(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
 pub fn Link.is_closed(l: Link) -> bool { l.channel is .Closed }
 
 /// Starts to connect. Goes on in [[Link.exchange]].
-pub fn Link.start(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { mqtt.Error } {
+pub fn Link.start(mut l: Link) needs { std.sys.Net, tls.Tls, std.sys.Dns, std.sys.Clock } fails { mqtt.Error } {
     let c = l.config
     l.attempt_until = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(c.connect_timeout_ms, 1_000_000))
     if l.fake is .Some(script) {
@@ -214,7 +215,7 @@ pub fn Link.start(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
 }
 
 /// Tries the next address. `last` is why the one before didn't work.
-priv fn Link.dial(mut l: Link, last: mqtt.Error) needs { std.sys.Net, std.sys.Clock } fails { mqtt.Error } {
+priv fn Link.dial(mut l: Link, last: mqtt.Error) needs { std.sys.Net, tls.Tls, std.sys.Clock } fails { mqtt.Error } {
     let why = last.clone()
     loop {
         let left = l.addresses.len()
@@ -248,7 +249,7 @@ priv fn server_name(host: str) -> tls.ServerName {
 }
 
 /// Goes one step further in setting up the connection. False if there is nothing to do but wait.
-pub fn Link.advance(mut l: Link) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { mqtt.Error } {
+pub fn Link.advance(mut l: Link) -> bool needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { mqtt.Error } {
     let now = std.sys.Clock.now()
     match move l.channel {
         .Dialing { fd } => {
@@ -283,7 +284,16 @@ pub fn Link.advance(mut l: Link) -> bool needs { std.sys.Net, std.sys.Poll, std.
                 fail e.clone()
             }
             let config = tls.ClientConfig { server_name: server_name(l.config.host), roots: roots.clone() }
-            l.channel = .Securing { hs: tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall()) }
+            // `client_manual` closes the socket itself when it fails, so the poller must forget it first.
+            if l.watched is .Some(_) { std.sys.Poll.deregister_fd(mut l.poll, fd.borrow()) ?? () }
+            l.watched = .None
+            let hs = try { tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())? } catch {
+                e => {
+                    l.channel = .Closed
+                    fail tls_error(l.config, e)
+                },
+            }
+            l.channel = .Securing { hs }
             true
         },
         .Securing { hs } => {
@@ -330,7 +340,7 @@ priv fn Link.connected(mut l: Link) needs { std.sys.Random } fails { mqtt.Error 
 }
 
 /// Sends the upgrade request, and looks for its answer.
-priv fn Link.read_upgrade(mut l: Link) -> bool needs { std.sys.Net } fails { mqtt.Error } {
+priv fn Link.read_upgrade(mut l: Link) -> bool needs { std.sys.Net, tls.Tls } fails { mqtt.Error } {
     let key: str = if l.upgrade is .Some(k) { k.clone() } else { return false }
     l.flush()?
     if !l.read(true)? { return false }
@@ -370,13 +380,13 @@ pub fn Link.send(mut l: Link, move bytes: std.bytes.Bytes) needs { std.sys.Rando
 }
 
 /// Sends what is in `next`, as far as the socket takes it.
-pub fn Link.send_next(mut l: Link) needs { std.sys.Net, std.sys.Random } fails { mqtt.Error } {
+pub fn Link.send_next(mut l: Link) needs { std.sys.Net, tls.Tls, std.sys.Random } fails { mqtt.Error } {
     l.send(std.mem.replace(mut l.next, std.bytes.Bytes.new()))?
     l.flush()?
 }
 
 /// Writes everything, waiting for the socket if necessary, but not past `until`.
-pub fn Link.finish(mut l: Link, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mqtt.Error } {
+pub fn Link.finish(mut l: Link, until: u64) needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Clock } fails { mqtt.Error } {
     loop {
         l.flush()?
         if l.is_flushed() || std.sys.Clock.now() >= until { break }
@@ -385,7 +395,7 @@ pub fn Link.finish(mut l: Link, until: u64) needs { std.sys.Net, std.sys.Poll, s
 }
 
 /// Writes what the socket takes, and counts it in `written`.
-pub fn Link.flush(mut l: Link) needs { std.sys.Net } fails { mqtt.Error } {
+pub fn Link.flush(mut l: Link) needs { std.sys.Net, tls.Tls } fails { mqtt.Error } {
     while !l.is_flushed() {
         match l.push()? {
             .Bytes(_) => (),
@@ -399,7 +409,7 @@ pub fn Link.flush(mut l: Link) needs { std.sys.Net } fails { mqtt.Error } {
 }
 
 /// One write to the socket.
-priv fn Link.push(mut l: Link) -> Moved needs { std.sys.Net } fails { mqtt.Error } {
+priv fn Link.push(mut l: Link) -> Moved needs { std.sys.Net, tls.Tls } fails { mqtt.Error } {
     let empty = l.output_at == l.output.len()
     match move l.channel {
         .Plain { fd } => {
@@ -454,7 +464,7 @@ priv fn Link.push(mut l: Link) -> Moved needs { std.sys.Net } fails { mqtt.Error
 }
 
 /// Reads packets that have arrived onto the end of `input`. False if there was nothing.
-pub fn Link.fill(mut l: Link) -> bool needs { std.sys.Net, std.sys.Random } fails { mqtt.Error } {
+pub fn Link.fill(mut l: Link) -> bool needs { std.sys.Net, tls.Tls, std.sys.Random } fails { mqtt.Error } {
     if l.websocket is .None { return l.read(false)? }
     if l.raw.is_empty() && !l.read(true)? { return false }
     let before = l.input.len()
@@ -473,7 +483,7 @@ pub fn Link.fill(mut l: Link) -> bool needs { std.sys.Net, std.sys.Random } fail
 }
 
 /// Reads once, into `raw` or `input`. False if there was nothing.
-priv fn Link.read(mut l: Link, raw: bool) -> bool needs { std.sys.Net } fails { mqtt.Error } {
+priv fn Link.read(mut l: Link, raw: bool) -> bool needs { std.sys.Net, tls.Tls } fails { mqtt.Error } {
     let into = if raw { std.mem.replace(mut l.raw, std.bytes.Bytes.new()) } else { std.mem.replace(mut l.input, std.bytes.Bytes.new()) }
     let got = try l.pull(mut into)
     if raw { l.raw = into } else { l.input = into }
@@ -486,7 +496,7 @@ priv fn Link.read(mut l: Link, raw: bool) -> bool needs { std.sys.Net } fails { 
 }
 
 /// One read from the socket. A TLS record may bring more than [[READ_LEN]].
-priv fn Link.pull(mut l: Link, mut out: std.bytes.Bytes) -> Moved needs { std.sys.Net } fails { mqtt.Error } {
+priv fn Link.pull(mut l: Link, mut out: std.bytes.Bytes) -> Moved needs { std.sys.Net, tls.Tls } fails { mqtt.Error } {
     match move l.channel {
         .Plain { fd } => {
             if std.mem.replace(mut l.drained, false) {
