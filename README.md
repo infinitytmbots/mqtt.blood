@@ -10,7 +10,7 @@
 
 > [!WARNING]
 > **Not for production yet.** Blood is early pre-alpha, and nobody has audited its TLS and cryptography, nor its bindings to AWS-LC.
-> This version is built and tested with Blood 0.0.28, Mosquitto 2.1.4 and EMQX 6.2.4.
+> This version is built and tested with Blood 0.0.30, Mosquitto 2.1.4 and EMQX 6.2.4.
 
 mqtt is a library for the [Blood](https://github.com/anomalyco/blood) programming language. It speaks MQTT 5.0 and 3.1.1 over TCP, TLS and WebSocket.
 
@@ -34,7 +34,7 @@ A client needs the network, so Blood asks you to allow that. Put this in your `p
 ```rust
 Package {
     name: "app"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "app.main"
     deps: [
         Dep {
