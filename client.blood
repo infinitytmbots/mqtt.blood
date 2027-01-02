@@ -530,7 +530,7 @@ priv fn Client.write_now(c: Client, now: u64) -> bool needs { Io } {
 /// The link, with everything that can be written now, if writing is all there is to do.
 priv fn State.take_to_write(mut s: State, now: u64) -> Option<internal.Link> {
     if now >= s.served_ns + SERVE_EVERY_NS || !s.session.is_connected() { return .None }
-    let ready = if s.link is .Some(l) { l.open && l.is_flushed() } else { false }
+    let ready = if s.link.view_of() is .Some(l) { l.open && l.is_flushed() } else { false }
     if !ready { return .None }
     s.session.pump(now)
     if !s.session.has_output() { return .None }

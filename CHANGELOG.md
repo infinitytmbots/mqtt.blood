@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
 
+## 0.2.1
+
+- Updated to Blood 0.0.30, where `std.sys.Poller` is move-only.
+
 ## 0.2.0
 
 For Blood 0.0.28. Apps now choose who does TLS, because Blood 0.0.27 leaves that to them. This breaks code written for 0.1.2, which doesn't compile with Blood 0.0.26 or later.
